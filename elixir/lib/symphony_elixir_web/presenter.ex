@@ -75,6 +75,7 @@ defmodule SymphonyElixirWeb.Presenter do
       },
       running: running && running_issue_payload(running),
       retry: retry && retry_issue_payload(retry),
+      debug: issue_debug_payload(running, retry),
       logs: %{
         codex_session_logs: []
       },
@@ -157,6 +158,65 @@ defmodule SymphonyElixirWeb.Presenter do
     }
   end
 
+  defp issue_debug_payload(running, retry) do
+    %{
+      last_event: (running && running.last_codex_event) || nil,
+      last_event_at: running && iso8601(running.last_codex_timestamp),
+      last_message: running && summarize_message(running.last_codex_message),
+      tokens: issue_tokens(running),
+      current_tool_call: current_tool_call(running),
+      stall: stall_payload(running, retry)
+    }
+  end
+
+  defp issue_tokens(nil), do: %{input_tokens: 0, output_tokens: 0, total_tokens: 0}
+
+  defp issue_tokens(running) do
+    %{
+      input_tokens: running.codex_input_tokens,
+      output_tokens: running.codex_output_tokens,
+      total_tokens: running.codex_total_tokens
+    }
+  end
+
+  defp current_tool_call(nil), do: nil
+
+  defp current_tool_call(running) do
+    running.last_codex_message
+    |> unwrap_codex_message_payload()
+    |> tool_name_from_payload()
+  end
+
+  defp stall_payload(running, retry) do
+    timeout_ms = Config.settings!().codex.stall_timeout_ms
+
+    %{
+      timeout_ms: timeout_ms,
+      last_activity_at: last_activity_at(running),
+      elapsed_ms: stall_elapsed_ms(running),
+      reason: stall_reason(retry)
+    }
+  end
+
+  defp stall_reason(nil), do: nil
+  defp stall_reason(retry), do: retry.error
+
+  defp stall_elapsed_ms(nil), do: nil
+
+  defp stall_elapsed_ms(running) do
+    case last_activity_datetime(running) do
+      %DateTime{} = timestamp -> max(0, DateTime.diff(DateTime.utc_now(), timestamp, :millisecond))
+      _ -> nil
+    end
+  end
+
+  defp last_activity_at(nil), do: nil
+  defp last_activity_at(running), do: running |> last_activity_datetime() |> iso8601()
+
+  defp last_activity_datetime(running) do
+    Map.get(running, :last_codex_timestamp) || Map.get(running, :started_at)
+  end
+
   defp workspace_path(issue_identifier, running, retry) do
     (running && Map.get(running, :workspace_path)) ||
       (retry && Map.get(retry, :workspace_path)) ||
@@ -180,6 +240,71 @@ defmodule SymphonyElixirWeb.Presenter do
 
   defp summarize_message(nil), do: nil
   defp summarize_message(message), do: StatusDashboard.humanize_codex_message(message)
+
+  defp unwrap_codex_message_payload(%{} = message) do
+    cond do
+      is_binary(map_value(message, ["method", :method])) -> message
+      true -> map_value(message, ["payload", :payload]) || map_value(message, ["message", :message]) || message
+    end
+  end
+
+  defp unwrap_codex_message_payload(message), do: message
+
+  defp tool_name_from_payload(%{} = payload) do
+    method = map_value(payload, ["method", :method])
+
+    cond do
+      method in ["item/tool/call", "tool/call"] ->
+        map_path(payload, ["params", "tool"]) ||
+          map_path(payload, ["params", "name"]) ||
+          map_path(payload, [:params, :tool]) ||
+          map_path(payload, [:params, :name])
+
+      method in ["codex/event/mcp_tool_call_begin", "codex/event/mcp_tool_call_end"] ->
+        map_path(payload, ["params", "msg", "tool"]) ||
+          map_path(payload, ["params", "msg", "name"]) ||
+          map_path(payload, ["params", "msg", "server"]) ||
+          map_path(payload, [:params, :msg, :tool]) ||
+          map_path(payload, [:params, :msg, :name]) ||
+          map_path(payload, [:params, :msg, :server])
+
+      true ->
+        nil
+    end
+    |> blank_to_nil()
+  end
+
+  defp tool_name_from_payload(_payload), do: nil
+
+  defp map_value(%{} = map, keys) when is_list(keys) do
+    Enum.find_value(keys, fn key ->
+      case Map.fetch(map, key) do
+        {:ok, value} -> value
+        :error -> nil
+      end
+    end)
+  end
+
+  defp map_value(_map, _keys), do: nil
+
+  defp map_path(map, keys) when is_map(map) and is_list(keys) do
+    Enum.reduce_while(keys, map, fn key, acc ->
+      if is_map(acc) and Map.has_key?(acc, key) do
+        {:cont, Map.fetch!(acc, key)}
+      else
+        {:halt, nil}
+      end
+    end)
+  end
+
+  defp map_path(_map, _keys), do: nil
+
+  defp blank_to_nil(value) when is_binary(value) do
+    trimmed = String.trim(value)
+    if trimmed == "", do: nil, else: trimmed
+  end
+
+  defp blank_to_nil(_value), do: nil
 
   defp due_at_iso8601(due_in_ms) when is_integer(due_in_ms) do
     DateTime.utc_now()

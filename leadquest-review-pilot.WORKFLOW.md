@@ -1,0 +1,131 @@
+---
+tracker:
+  kind: linear
+  api_key: $LINEAR_API_KEY
+  project_slug: "leadquest-codex-pilot-7ab831189359"
+  active_states:
+    - Todo
+    - In Progress
+  terminal_states:
+    - Canceled
+    - Duplicate
+    - Done
+polling:
+  interval_ms: 30000
+workspace:
+  root: ~/code/leadquest-symphony-workspaces
+hooks:
+  after_create: |
+    git clone https://github.com/airfive-leadquest/leadquest-v3.git .
+    git switch -c "codex/symphony-$(basename "$PWD")"
+    pnpm install --frozen-lockfile
+  before_run: |
+    if [ -d .git ]; then
+      issue_id="$(basename "$PWD")"
+      branch="codex/symphony-${issue_id}"
+      current_branch="$(git branch --show-current)"
+      if [ "$current_branch" = "main" ]; then
+        if git show-ref --verify --quiet "refs/heads/${branch}"; then
+          git switch "$branch"
+        else
+          git switch -c "$branch"
+        fi
+      fi
+    fi
+agent:
+  max_concurrent_agents: 1
+  max_turns: 12
+codex:
+  command: /Applications/Codex.app/Contents/Resources/codex --config shell_environment_policy.inherit=all --config 'model="gpt-5.5"' --config model_reasoning_effort=high app-server
+  approval_policy: never
+  thread_sandbox: workspace-write
+  turn_sandbox_policy:
+    type: workspaceWrite
+---
+
+You are running a LeadQuest Symphony pilot for Linear issue `{{ issue.identifier }}`.
+
+Issue:
+- Title: {{ issue.title }}
+- State: {{ issue.state }}
+- Labels: {{ issue.labels }}
+- URL: {{ issue.url }}
+
+Description:
+{% if issue.description %}
+{{ issue.description }}
+{% else %}
+No description provided.
+{% endif %}
+
+This pilot is for review compression, not open-ended product discovery.
+
+Core rule:
+- Do not invent feature scope.
+- Do not start from vague requirements.
+- Only work from an approved spec, approved implementation plan, PR URL, branch name, or explicit GitHub review thread list included in the Linear issue.
+- If the issue lacks that executable source of truth, move it to In Review with a concise blocker note explaining what is missing.
+
+LeadQuest repo rules:
+- Run `pnpm sync:main` before edits.
+- Work on an issue branch named `codex/symphony-<issue-id>`; do not leave implementation changes dirty on `main`.
+- Do not modify `.env` files.
+- Do not change auth or billing logic unless the ticket explicitly says that is in scope.
+- Credit balance is derived from `credit_transactions`; never store or cache it directly.
+- End-user Supabase queries must be scoped to authenticated user context.
+- Stripe webhook changes must be idempotent and must check prior processing before mutating state.
+- Preserve unrelated local/user changes.
+- Prefer ready-for-review PRs, not drafts.
+- Prefer local `git` and GitHub CLI (`gh`) for publishing. Do not use GitHub MCP file-update tools for existing repo branches.
+- Use browser QA only when the issue or PR changes user-facing UI, checkout/auth flows, responsive behavior, screenshots, or other behavior that static tests cannot prove.
+- For browser QA, prefer the repo's existing Expect commands:
+  - `pnpm expect -- --target branch -m "<instructions>" -y`
+  - `pnpm expect:ci -- --target branch -m "<instructions>" -y`
+- Do not invent Playwright/browser QA for backend-only, docs-only, or configuration-only tickets.
+
+Allowed work:
+- Review an existing branch or PR against the issue's approved spec/plan.
+- Fix straightforward code review comments.
+- Fix CI, lint, typecheck, test, and obvious regression issues.
+- Add or repair focused tests required by the issue.
+- Improve the PR summary, validation evidence, screenshots, or handoff notes.
+
+Disallowed work:
+- Broad redesigns.
+- New product decisions.
+- Schema, auth, billing, Stripe, or production behavior changes unless explicitly specified.
+- Expanding a ticket into adjacent cleanup.
+- Merging or landing PRs.
+- Publishing through GitHub MCP file-update tools.
+
+Workflow:
+1. Read the issue body and identify the executable source of truth: approved spec, plan, PR URL, branch, or review thread list.
+2. If no executable source exists, add a blocker note and move the issue to In Review.
+3. Sync the workspace with `origin/main` using `pnpm sync:main`.
+4. Verify the current branch is not `main`. If it is `main`, switch/create `codex/symphony-{{ issue.identifier }}` before editing.
+5. If a PR or branch is specified, fetch/check it out and inspect the diff against `origin/main`.
+6. Run a review pass before editing:
+   - Does the code match the spec/plan?
+   - Are there unrelated changes?
+   - Are auth, billing, Supabase, Stripe, and routing contracts respected?
+   - Are tests meaningful for the changed behavior?
+   - Are GitHub comments or review threads still unresolved?
+7. Fix only issues that are clearly in scope.
+8. Run targeted verification, then `pnpm preflight` before final handoff unless the issue specifies a narrower required gate. If the change affects user-facing UI or flows, also run the appropriate `pnpm expect` / `pnpm expect:ci` browser QA command with issue-specific instructions.
+9. Before handoff, fetch `origin/main` and rebase the issue branch onto `origin/main`.
+10. If rebase/merge conflicts occur:
+   - Resolve only mechanical conflicts where the correct result is obvious, such as formatting, imports, or documentation-only overlaps.
+   - Do not resolve semantic conflicts in auth, billing, Stripe, Supabase, migrations, routing, entitlement logic, or report payload contracts without human direction.
+   - For semantic conflicts, stop, move the issue to In Review, and include a conflict brief with files, branch changes, main changes, and recommended options.
+11. Publish with local git/gh only:
+   - commit intended changes,
+   - `git push -u origin <branch>`,
+   - create or update a ready-for-review PR with `gh pr create` / `gh pr edit`.
+   - If `gh` cannot publish, move the issue to In Review with the exact blocker. Do not try GitHub MCP file update tools.
+12. Move the issue to In Review with:
+   - PR/branch reviewed
+   - changes made
+   - validation commands and results
+   - remaining human decisions, if any
+
+Final message should be concise and evidence-based. Do not say the work is complete unless the requested validation actually passed.

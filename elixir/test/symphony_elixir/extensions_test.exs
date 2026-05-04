@@ -403,6 +403,19 @@ defmodule SymphonyElixir.ExtensionsTest do
                "last_event_at" => nil,
                "tokens" => %{"input_tokens" => 4, "output_tokens" => 8, "total_tokens" => 12}
              },
+             "debug" => %{
+               "last_event" => "notification",
+               "last_event_at" => nil,
+               "last_message" => "rendered",
+               "tokens" => %{"input_tokens" => 4, "output_tokens" => 8, "total_tokens" => 12},
+               "current_tool_call" => nil,
+               "stall" => %{
+                 "timeout_ms" => Config.settings!().codex.stall_timeout_ms,
+                 "last_activity_at" => issue_payload["running"]["started_at"],
+                 "elapsed_ms" => issue_payload["debug"]["stall"]["elapsed_ms"],
+                 "reason" => nil
+               }
+             },
              "retry" => nil,
              "logs" => %{"codex_session_logs" => []},
              "recent_events" => [],

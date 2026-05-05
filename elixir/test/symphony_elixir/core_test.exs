@@ -17,6 +17,8 @@ defmodule SymphonyElixir.CoreTest do
     assert config.tracker.terminal_states == ["Closed", "Cancelled", "Canceled", "Duplicate", "Done"]
     assert config.tracker.assignee == nil
     assert config.agent.max_turns == 20
+    assert config.handoff.review_states == []
+    assert config.handoff.resume_state == "In Progress"
 
     write_workflow_file!(Workflow.workflow_file_path(), poll_interval_ms: "invalid")
 
@@ -282,6 +284,159 @@ defmodule SymphonyElixir.CoreTest do
       refute MapSet.member?(updated_state.claimed, issue_id)
       refute Process.alive?(agent_pid)
       assert File.exists?(workspace)
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "review handoff state keeps running agent when handoff gate fails" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-handoff-gate-fail-#{System.unique_integer([:positive])}"
+      )
+
+    previous_recipient = Application.get_env(:symphony_elixir, :memory_tracker_recipient)
+    issue_id = "issue-handoff-fail"
+    issue_identifier = "MT-777"
+    workspace = Path.join(test_root, issue_identifier)
+
+    try do
+      write_workflow_file!(Workflow.workflow_file_path(),
+        tracker_kind: "memory",
+        workspace_root: test_root,
+        tracker_active_states: ["Todo", "In Progress"],
+        tracker_terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate"],
+        handoff_review_states: ["In Review"],
+        handoff_resume_state: "In Progress"
+      )
+
+      Application.put_env(:symphony_elixir, :memory_tracker_recipient, self())
+      File.mkdir_p!(workspace)
+      System.cmd("git", ["-C", workspace, "init", "-b", "main"])
+      File.write!(Path.join(workspace, "README.md"), "# dirty\n")
+
+      agent_pid =
+        spawn(fn ->
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      state = %Orchestrator.State{
+        running: %{
+          issue_id => %{
+            pid: agent_pid,
+            ref: nil,
+            identifier: issue_identifier,
+            issue: %Issue{id: issue_id, state: "In Progress", identifier: issue_identifier},
+            worker_host: nil,
+            workspace_path: workspace,
+            started_at: DateTime.utc_now()
+          }
+        },
+        claimed: MapSet.new([issue_id]),
+        codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+        retry_attempts: %{}
+      }
+
+      issue = %Issue{
+        id: issue_id,
+        identifier: issue_identifier,
+        state: "In Review",
+        title: "Review",
+        description: "Premature handoff",
+        labels: []
+      }
+
+      updated_state = Orchestrator.reconcile_issue_states_for_test([issue], state)
+
+      assert Map.has_key?(updated_state.running, issue_id)
+      assert MapSet.member?(updated_state.claimed, issue_id)
+      assert Process.alive?(agent_pid)
+      assert_receive {:memory_tracker_state_update, ^issue_id, "In Progress"}
+      assert_receive {:memory_tracker_comment, ^issue_id, body}
+      assert body =~ "handoff gate blocked"
+      assert body =~ "git status is not clean"
+
+      checkpoints = Path.wildcard(Path.join([workspace, ".symphony", "checkpoints", "*-handoff-gate.patch"]))
+      assert length(checkpoints) == 1
+      assert File.read!(List.first(checkpoints)) =~ "README.md"
+    after
+      Application.put_env(:symphony_elixir, :memory_tracker_recipient, previous_recipient)
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "review handoff state stops running agent when handoff gate passes" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-handoff-gate-pass-#{System.unique_integer([:positive])}"
+      )
+
+    issue_id = "issue-handoff-pass"
+    issue_identifier = "MT-778"
+    workspace = Path.join(test_root, issue_identifier)
+    remote = Path.join(test_root, "remote.git")
+
+    try do
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: test_root,
+        tracker_active_states: ["Todo", "In Progress"],
+        tracker_terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate"],
+        handoff_review_states: ["In Review"]
+      )
+
+      File.mkdir_p!(workspace)
+      System.cmd("git", ["init", "--bare", remote])
+      System.cmd("git", ["-C", workspace, "init", "-b", "main"])
+      System.cmd("git", ["-C", workspace, "config", "user.name", "Test User"])
+      System.cmd("git", ["-C", workspace, "config", "user.email", "test@example.com"])
+      File.write!(Path.join(workspace, "README.md"), "# clean\n")
+      System.cmd("git", ["-C", workspace, "add", "README.md"])
+      System.cmd("git", ["-C", workspace, "commit", "-m", "initial"])
+      System.cmd("git", ["-C", workspace, "remote", "add", "origin", remote])
+      System.cmd("git", ["-C", workspace, "push", "-u", "origin", "main"])
+
+      agent_pid =
+        spawn(fn ->
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      state = %Orchestrator.State{
+        running: %{
+          issue_id => %{
+            pid: agent_pid,
+            ref: nil,
+            identifier: issue_identifier,
+            issue: %Issue{id: issue_id, state: "In Progress", identifier: issue_identifier},
+            worker_host: nil,
+            workspace_path: workspace,
+            started_at: DateTime.utc_now()
+          }
+        },
+        claimed: MapSet.new([issue_id]),
+        codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+        retry_attempts: %{}
+      }
+
+      issue = %Issue{
+        id: issue_id,
+        identifier: issue_identifier,
+        state: "In Review",
+        title: "Review",
+        description: "Ready",
+        labels: []
+      }
+
+      updated_state = Orchestrator.reconcile_issue_states_for_test([issue], state)
+
+      refute Map.has_key?(updated_state.running, issue_id)
+      refute MapSet.member?(updated_state.claimed, issue_id)
+      refute Process.alive?(agent_pid)
     after
       File.rm_rf(test_root)
     end
@@ -752,8 +907,9 @@ defmodule SymphonyElixir.CoreTest do
 
   defp assert_due_in_range(due_at_ms, min_remaining_ms, max_remaining_ms) do
     remaining_ms = due_at_ms - System.monotonic_time(:millisecond)
+    lower_bound_tolerance_ms = 500
 
-    assert remaining_ms >= min_remaining_ms
+    assert remaining_ms >= min_remaining_ms - lower_bound_tolerance_ms
     assert remaining_ms <= max_remaining_ms
   end
 

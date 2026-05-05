@@ -7,7 +7,7 @@ defmodule SymphonyElixir.Orchestrator do
   require Logger
   import Bitwise, only: [<<<: 2]
 
-  alias SymphonyElixir.{AgentRunner, Config, StatusDashboard, Tracker, Workspace}
+  alias SymphonyElixir.{AgentRunner, Config, HandoffGate, StatusDashboard, Tracker, Workspace}
   alias SymphonyElixir.Linear.Issue
 
   @continuation_retry_delay_ms 1_000
@@ -359,6 +359,9 @@ defmodule SymphonyElixir.Orchestrator do
       active_issue_state?(issue.state, active_states) ->
         refresh_running_issue_state(state, issue)
 
+      HandoffGate.review_state?(issue.state) ->
+        handle_review_handoff_state(issue, state)
+
       true ->
         Logger.info("Issue moved to non-active state: #{issue_context(issue)} state=#{issue.state}; stopping active agent")
 
@@ -367,6 +370,61 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp reconcile_issue_state(_issue, state, _active_states, _terminal_states), do: state
+
+  defp handle_review_handoff_state(%Issue{} = issue, %State{} = state) do
+    case Map.get(state.running, issue.id) do
+      nil ->
+        Logger.info("Issue moved to review state without a running entry: #{issue_context(issue)} state=#{issue.state}; stopping active agent")
+
+        terminate_running_issue(state, issue.id, false)
+
+      running_entry ->
+        case HandoffGate.validate(issue, running_entry) do
+          :ok ->
+            Logger.info("Issue passed handoff gate: #{issue_context(issue)} state=#{issue.state}; stopping active agent")
+
+            terminate_running_issue(state, issue.id, false)
+
+          {:error, errors} ->
+            Logger.warning("Issue failed handoff gate: #{issue_context(issue)} state=#{issue.state}; keeping active agent errors=#{inspect(errors)}")
+
+            maybe_comment_handoff_failure(issue, errors)
+            maybe_resume_handoff_issue(issue)
+            refresh_running_issue_state(state, %{issue | state: Config.settings!().handoff.resume_state})
+        end
+    end
+  end
+
+  defp maybe_comment_handoff_failure(%Issue{id: issue_id}, errors) when is_binary(issue_id) do
+    if Config.settings!().handoff.comment_on_failure do
+      body = """
+      Symphony handoff gate blocked premature review handoff.
+
+      The active agent is being kept in the work loop and the issue is being moved back to `#{Config.settings!().handoff.resume_state}`.
+
+      Gate failures:
+      #{Enum.map_join(errors, "\n", &("- " <> String.replace(&1, "\n", "\n  ")))}
+      """
+
+      case Tracker.create_comment(issue_id, body) do
+        :ok -> :ok
+        {:error, reason} -> Logger.warning("Failed to comment on handoff gate failure: #{inspect(reason)}")
+      end
+    end
+  end
+
+  defp maybe_comment_handoff_failure(_issue, _errors), do: :ok
+
+  defp maybe_resume_handoff_issue(%Issue{id: issue_id}) when is_binary(issue_id) do
+    resume_state = Config.settings!().handoff.resume_state
+
+    case Tracker.update_issue_state(issue_id, resume_state) do
+      :ok -> :ok
+      {:error, reason} -> Logger.warning("Failed to move issue back to #{resume_state}: #{inspect(reason)}")
+    end
+  end
+
+  defp maybe_resume_handoff_issue(_issue), do: :ok
 
   defp reconcile_missing_running_issue_ids(%State{} = state, requested_issue_ids, issues)
        when is_list(requested_issue_ids) and is_list(issues) do

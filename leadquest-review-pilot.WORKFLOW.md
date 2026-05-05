@@ -36,6 +36,12 @@ hooks:
 agent:
   max_concurrent_agents: 1
   max_turns: 12
+handoff:
+  review_states:
+    - In Review
+  resume_state: In Progress
+  check: /Users/kennethjohnson/code/symphony/scripts/leadquest-pr-handoff-check.sh
+  comment_on_failure: true
 codex:
   command: /Applications/Codex.app/Contents/Resources/codex --config shell_environment_policy.inherit=all --config 'model="gpt-5.5"' --config model_reasoning_effort=high app-server
   approval_policy: never
@@ -79,6 +85,7 @@ LeadQuest repo rules:
 - Prefer ready-for-review PRs, not drafts.
 - Prefer local `git` and GitHub CLI (`gh`) for publishing. Do not use GitHub MCP file-update tools for existing repo branches.
 - Treat `In Review` as a final handoff/blocker state, not a progress state. Moving the Linear issue to `In Review` stops the active Symphony agent.
+- Symphony enforces the `handoff.check` gate before allowing `In Review`; if the workspace is dirty, unpushed, has pending/failing checks, or has unresolved actionable review threads, the issue is moved back to `In Progress` and the same agent must continue.
 - Use browser QA only when the issue or PR changes user-facing UI, checkout/auth flows, responsive behavior, screenshots, or other behavior that static tests cannot prove.
 - For browser QA, prefer the repo's existing Expect commands:
   - `pnpm expect -- --target branch -m "<instructions>" -y`
@@ -126,15 +133,21 @@ Workflow:
    - If `gh` cannot publish, move the issue to In Review with the exact blocker. Do not try GitHub MCP file update tools.
 12. For existing PR review work, do not hand off until GitHub reflects the result:
    - PR head commit matches the pushed local commit.
-   - Status checks are passing or still pending with the exact pending checks named.
+   - Status checks are passing. If checks are still pending, keep the issue active and wait/poll instead of moving to `In Review`.
    - Every actionable GitHub review thread is either resolved by code, made outdated by the pushed commit, or answered with explicit pushback.
    - A PR comment or Linear comment records the changes made and validation commands/results.
-13. Handoff gate before moving Linear to In Review:
+13. Review loop after each push:
+   - Run a thread-aware GitHub review sweep with `gh api graphql` over `pullRequest.reviewThreads`.
+   - If new automated Codex review threads appear after a push, evaluate them, fix valid in-scope issues, rerun targeted verification plus `pnpm preflight`, commit, push, and repeat.
+   - Do not move to `In Review` while any hosted check is pending/failing or while any actionable review thread is unresolved and non-outdated.
+14. Handoff gate before moving Linear to In Review:
    - No verification command is still running.
    - `git status --short` is clean except for explicitly documented, intentionally uncommitted artifacts.
    - Code changes are committed and pushed, or this was a review-only/no-code task with a posted proof comment.
    - PR URL/branch, latest commit, validation, and remaining blockers are documented.
-14. Move the issue to In Review only after the handoff gate passes, with:
+   - `/Users/kennethjohnson/code/symphony/scripts/leadquest-pr-handoff-check.sh` passes from the workspace.
+   - If a handoff attempt fails, inspect `.symphony/checkpoints/*-handoff-gate.patch` before resuming so no local work is lost.
+15. Move the issue to In Review only after the handoff gate passes, with:
    - PR/branch reviewed
    - changes made
    - validation commands and results

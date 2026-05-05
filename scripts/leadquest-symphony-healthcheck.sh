@@ -55,6 +55,10 @@ gh auth status >/dev/null 2>&1 || fail "gh CLI not authenticated"
 gh repo view airfive-leadquest/leadquest-v3 --json nameWithOwner,defaultBranchRef >/dev/null
 pass "GitHub gh publish path available"
 
+[ -x "$ROOT/scripts/leadquest-bootstrap-issue-branch.sh" ] || fail "LeadQuest branch bootstrap script is not executable"
+[ -x "$ROOT/scripts/leadquest-pr-handoff-check.sh" ] || fail "LeadQuest PR handoff check script is not executable"
+pass "LeadQuest bootstrap and handoff gate scripts are executable"
+
 cd "$ELIXIR_DIR"
 symphony_probe="$(mise exec -- ./bin/symphony 2>&1 || true)"
 if ! printf '%s' "$symphony_probe" | rg 'Symphony implementation|Usage: symphony' >/dev/null; then

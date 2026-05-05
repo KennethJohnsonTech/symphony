@@ -47,8 +47,14 @@ fi
 
 if [ -n "$branch" ]; then
   echo "Bootstrapping ${issue_identifier} from PR branch ${branch}"
-  git fetch origin "${branch}:${branch}"
-  git switch "$branch"
+  git fetch --depth 1 origin "+refs/heads/${branch}:refs/remotes/origin/${branch}"
+  if git show-ref --verify --quiet "refs/heads/${branch}"; then
+    git switch "$branch"
+    git reset --hard "origin/${branch}"
+  else
+    git switch --track -c "$branch" "origin/${branch}"
+  fi
+  git branch --set-upstream-to "origin/${branch}" "$branch"
 else
   branch="codex/symphony-${issue_identifier}"
   echo "No PR branch found for ${issue_identifier}; creating ${branch}"

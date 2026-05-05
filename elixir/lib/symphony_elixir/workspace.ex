@@ -193,6 +193,21 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
+  @spec run_handoff_check_hook(Path.t(), map() | String.t() | nil, worker_host()) ::
+          :ok | {:error, term()}
+  def run_handoff_check_hook(workspace, issue_or_identifier, worker_host \\ nil) when is_binary(workspace) do
+    issue_context = issue_context(issue_or_identifier)
+    handoff = Config.settings!().handoff
+
+    case handoff.check do
+      nil ->
+        :ok
+
+      command ->
+        run_hook(command, workspace, issue_context, "handoff_check", worker_host)
+    end
+  end
+
   defp workspace_path_for_issue(safe_id, nil) when is_binary(safe_id) do
     Config.settings!().workspace.root
     |> Path.join(safe_id)

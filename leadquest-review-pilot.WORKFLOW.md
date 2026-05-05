@@ -170,6 +170,7 @@ Workflow:
    - After each push, leave a `Symphony pushed` comment with commit SHA, verification commands/results, and what the next wait is checking.
    - After each push, wait for GitHub Codex to review the latest head commit or for the configured quiet period to elapse before attempting handoff.
    - While checks or Codex review are pending, leave a `Symphony waiting` comment with pending check names or review status and the next poll expectation.
+   - Do not run long-lived watch commands such as `gh run watch`, `gh pr checks --watch`, or open-ended sleep loops inside the Codex turn. If checks or reviews are pending, post `Symphony waiting`, leave the issue in `In Progress`, and end the turn so the runner can resume later without spending model tokens on passive waiting.
    - Do not move to `In Review` while any hosted check is pending/failing or while any actionable review thread is unresolved and non-outdated.
 14. Handoff gate before moving Linear to In Review:
    - No verification command is still running.

@@ -368,6 +368,83 @@ defmodule SymphonyElixir.CoreTest do
     end
   end
 
+  test "review handoff state stays in review when tracker resume fails" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-handoff-resume-fail-#{System.unique_integer([:positive])}"
+      )
+
+    previous_recipient = Application.get_env(:symphony_elixir, :memory_tracker_recipient)
+    previous_update_result = Application.get_env(:symphony_elixir, :memory_tracker_state_update_result)
+    issue_id = "issue-handoff-resume-fail"
+    issue_identifier = "MT-779"
+    workspace = Path.join(test_root, issue_identifier)
+
+    try do
+      write_workflow_file!(Workflow.workflow_file_path(),
+        tracker_kind: "memory",
+        workspace_root: test_root,
+        tracker_active_states: ["Todo", "In Progress"],
+        tracker_terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate"],
+        handoff_review_states: ["In Review"],
+        handoff_resume_state: "In Progress"
+      )
+
+      Application.put_env(:symphony_elixir, :memory_tracker_recipient, self())
+      Application.put_env(:symphony_elixir, :memory_tracker_state_update_result, {:error, :linear_down})
+
+      File.mkdir_p!(workspace)
+      System.cmd("git", ["-C", workspace, "init", "-b", "main"])
+      File.write!(Path.join(workspace, "README.md"), "# dirty\n")
+
+      agent_pid =
+        spawn(fn ->
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      state = %Orchestrator.State{
+        running: %{
+          issue_id => %{
+            pid: agent_pid,
+            ref: nil,
+            identifier: issue_identifier,
+            issue: %Issue{id: issue_id, state: "In Progress", identifier: issue_identifier},
+            worker_host: nil,
+            workspace_path: workspace,
+            started_at: DateTime.utc_now()
+          }
+        },
+        claimed: MapSet.new([issue_id]),
+        codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+        retry_attempts: %{}
+      }
+
+      issue = %Issue{
+        id: issue_id,
+        identifier: issue_identifier,
+        state: "In Review",
+        title: "Review",
+        description: "Premature handoff",
+        labels: []
+      }
+
+      updated_state = Orchestrator.reconcile_issue_states_for_test([issue], state)
+
+      assert updated_state.running[issue_id].issue.state == "In Review"
+      assert Process.alive?(agent_pid)
+      assert_receive {:memory_tracker_comment, ^issue_id, body}
+      assert body =~ "handoff gate blocked"
+      refute_receive {:memory_tracker_state_update, ^issue_id, "In Progress"}, 100
+    after
+      Application.put_env(:symphony_elixir, :memory_tracker_recipient, previous_recipient)
+      Application.put_env(:symphony_elixir, :memory_tracker_state_update_result, previous_update_result)
+      File.rm_rf(test_root)
+    end
+  end
+
   test "review handoff state stops running agent when handoff gate passes" do
     test_root =
       Path.join(
@@ -437,6 +514,42 @@ defmodule SymphonyElixir.CoreTest do
       refute Map.has_key?(updated_state.running, issue_id)
       refute MapSet.member?(updated_state.claimed, issue_id)
       refute Process.alive?(agent_pid)
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "handoff gate accepts git worktree checkouts with gitdir files" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-handoff-worktree-#{System.unique_integer([:positive])}"
+      )
+
+    repo = Path.join(test_root, "repo")
+    linked_worktree = Path.join(test_root, "linked")
+    remote = Path.join(test_root, "remote.git")
+
+    try do
+      write_workflow_file!(Workflow.workflow_file_path(), handoff_review_states: ["In Review"])
+
+      File.mkdir_p!(test_root)
+      System.cmd("git", ["init", "--bare", remote])
+      System.cmd("git", ["init", "-b", "main", repo])
+      System.cmd("git", ["-C", repo, "config", "user.name", "Test User"])
+      System.cmd("git", ["-C", repo, "config", "user.email", "test@example.com"])
+      File.write!(Path.join(repo, "README.md"), "# clean\n")
+      System.cmd("git", ["-C", repo, "add", "README.md"])
+      System.cmd("git", ["-C", repo, "commit", "-m", "initial"])
+      System.cmd("git", ["-C", repo, "remote", "add", "origin", remote])
+      System.cmd("git", ["-C", repo, "push", "-u", "origin", "main"])
+      System.cmd("git", ["-C", repo, "worktree", "add", "-b", "feature", linked_worktree, "main"])
+      System.cmd("git", ["-C", linked_worktree, "push", "-u", "origin", "feature"])
+
+      issue = %Issue{id: "issue-worktree", identifier: "MT-780", state: "In Review"}
+      running_entry = %{workspace_path: linked_worktree, worker_host: nil}
+
+      assert :ok = SymphonyElixir.HandoffGate.validate(issue, running_entry)
     after
       File.rm_rf(test_root)
     end
@@ -1515,6 +1628,8 @@ defmodule SymphonyElixir.CoreTest do
       refute Enum.at(turn_texts, 1) =~ "You are an agent for this repository."
       assert Enum.at(turn_texts, 1) =~ "Continuation guidance:"
       assert Enum.at(turn_texts, 1) =~ "continuation turn #2 of 3"
+      assert Enum.at(turn_texts, 1) =~ "Before moving the issue to a review or handoff state"
+      assert Enum.at(turn_texts, 1) =~ "rerun the configured handoff check"
     after
       System.delete_env("SYMP_TEST_CODEx_TRACE")
       File.rm_rf(test_root)

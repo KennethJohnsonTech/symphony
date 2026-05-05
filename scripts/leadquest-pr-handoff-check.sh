@@ -13,6 +13,19 @@ command -v ruby >/dev/null 2>&1 || fail "ruby is required"
 codex_review_quiet_seconds="${LEADQUEST_PR_CODEX_REVIEW_QUIET_SECONDS:-900}"
 codex_review_wait_timeout_seconds="${LEADQUEST_PR_CODEX_REVIEW_WAIT_TIMEOUT_SECONDS:-1200}"
 codex_review_poll_seconds="${LEADQUEST_PR_CODEX_REVIEW_POLL_SECONDS:-30}"
+repo_owner="${LEADQUEST_GITHUB_OWNER:-airfive-leadquest}"
+repo_name="${LEADQUEST_GITHUB_REPO:-leadquest-v3}"
+repo_slug="${repo_owner}/${repo_name}"
+
+push_marker_path() {
+  local oid="$1" git_dir
+  git_dir="$(git rev-parse --git-dir)"
+  case "$git_dir" in
+    /*) ;;
+    *) git_dir="$(pwd)/$git_dir" ;;
+  esac
+  printf '%s\n' "$git_dir/symphony-push-markers/$oid.pushed_at"
+}
 
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || fail "workspace is not a git worktree"
 
@@ -36,7 +49,7 @@ if [ "$head" != "$upstream_head" ]; then
   fail "local HEAD ${head} does not match upstream ${upstream} ${upstream_head}"
 fi
 
-pr_json="$(gh pr view "$branch" --repo airfive-leadquest/leadquest-v3 --json number,url,headRefOid,statusCheckRollup,reviews,commits)"
+pr_json="$(gh pr view "$branch" --repo "$repo_slug" --json number,url,headRefOid,statusCheckRollup,reviews,commits)"
 pr_number="$(printf '%s' "$pr_json" | ruby -rjson -e 'puts JSON.parse(STDIN.read).fetch("number")')"
 pr_url="$(printf '%s' "$pr_json" | ruby -rjson -e 'puts JSON.parse(STDIN.read).fetch("url")')"
 pr_head="$(printf '%s' "$pr_json" | ruby -rjson -e 'puts JSON.parse(STDIN.read).fetch("headRefOid")')"
@@ -45,12 +58,16 @@ if [ "$pr_head" != "$head" ]; then
   fail "PR #${pr_number} head ${pr_head} does not match local HEAD ${head}"
 fi
 
+head_push_marker="$(push_marker_path "$head")"
+mkdir -p "$(dirname "$head_push_marker")"
+[ -f "$head_push_marker" ] || date +%s > "$head_push_marker"
+
 wait_for_codex_review_or_quiet_period() {
   local started_at now elapsed review_status
   started_at="$(date +%s)"
 
   while true; do
-    pr_json="$(gh pr view "$branch" --repo airfive-leadquest/leadquest-v3 --json number,url,headRefOid,statusCheckRollup,reviews,commits)"
+    pr_json="$(gh pr view "$branch" --repo "$repo_slug" --json number,url,headRefOid,statusCheckRollup,reviews,commits)"
     pr_head="$(printf '%s' "$pr_json" | ruby -rjson -e 'puts JSON.parse(STDIN.read).fetch("headRefOid")')"
 
     if [ "$pr_head" != "$head" ]; then
@@ -63,10 +80,12 @@ wait_for_codex_review_or_quiet_period() {
         head = pr.fetch("headRefOid")
         head_prefix = head[0, 10]
         quiet_seconds = Integer(ARGV.fetch(0))
-        commits = pr.fetch("commits", [])
-        head_commit = commits.find { |commit| commit["oid"] == head } || commits.last || {}
-        committed_at = head_commit["committedDate"] || head_commit["authoredDate"]
-        age_seconds = committed_at ? (Time.now.utc - Time.parse(committed_at)).to_i : 0
+        marker_path = ARGV.fetch(1)
+        marker_epoch =
+          if File.file?(marker_path)
+            File.read(marker_path).strip.to_i
+          end
+        age_seconds = marker_epoch.to_i.positive? ? (Time.now.to_i - marker_epoch.to_i) : 0
 
         codex_review = pr.fetch("reviews", []).any? do |review|
           author = review.dig("author", "login").to_s
@@ -83,7 +102,7 @@ wait_for_codex_review_or_quiet_period() {
         else
           puts "waiting:#{quiet_seconds - age_seconds}"
         end
-      ' "$codex_review_quiet_seconds"
+      ' "$codex_review_quiet_seconds" "$head_push_marker"
     )"
 
     case "$review_status" in
@@ -146,17 +165,43 @@ if ! printf '%s' "$pr_json" | ruby -rjson -e '
   fail "PR #${pr_number} has pending or failing checks"
 fi
 
-threads_json="$(
-  gh api graphql \
-    -f owner='airfive-leadquest' \
-    -f repo='leadquest-v3' \
-    -F number="$pr_number" \
-    -f query='query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){reviewThreads(first:100){nodes{id isResolved isOutdated path line comments(first:1){nodes{body url}}}}}}}'
-)"
+threads_file="$(mktemp)"
+trap 'rm -f "$threads_file"' EXIT
+after_cursor=""
 
-if ! printf '%s' "$threads_json" | ruby -rjson -e '
-  payload = JSON.parse(STDIN.read)
-  threads = payload.dig("data", "repository", "pullRequest", "reviewThreads", "nodes") || []
+while true; do
+  if [ -n "$after_cursor" ]; then
+    page_json="$(
+      gh api graphql \
+        -f owner="$repo_owner" \
+        -f repo="$repo_name" \
+        -F number="$pr_number" \
+        -f endCursor="$after_cursor" \
+        -f query='query($owner:String!,$repo:String!,$number:Int!,$endCursor:String){repository(owner:$owner,name:$repo){pullRequest(number:$number){reviewThreads(first:100,after:$endCursor){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line comments(first:1){nodes{body url}}}}}}}'
+    )"
+  else
+    page_json="$(
+      gh api graphql \
+        -f owner="$repo_owner" \
+        -f repo="$repo_name" \
+        -F number="$pr_number" \
+        -f query='query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){pullRequest(number:$number){reviewThreads(first:100){pageInfo{hasNextPage endCursor} nodes{id isResolved isOutdated path line comments(first:1){nodes{body url}}}}}}}'
+    )"
+  fi
+
+  printf '%s\n' "$page_json" >> "$threads_file"
+  has_next="$(printf '%s' "$page_json" | ruby -rjson -e 'puts JSON.parse(STDIN.read).dig("data","repository","pullRequest","reviewThreads","pageInfo","hasNextPage") ? "true" : "false"')"
+  [ "$has_next" = "true" ] || break
+  after_cursor="$(printf '%s' "$page_json" | ruby -rjson -e 'puts JSON.parse(STDIN.read).dig("data","repository","pullRequest","reviewThreads","pageInfo","endCursor").to_s')"
+  [ -n "$after_cursor" ] || fail "GitHub review thread pagination did not return an endCursor"
+done
+
+if ! ruby -rjson -e '
+  threads = STDIN.each_line.flat_map do |line|
+    next [] if line.strip.empty?
+    payload = JSON.parse(line)
+    payload.dig("data", "repository", "pullRequest", "reviewThreads", "nodes") || []
+  end
   unresolved = threads.reject { |thread| thread["isResolved"] || thread["isOutdated"] }
   unless unresolved.empty?
     unresolved.each do |thread|
@@ -165,7 +210,7 @@ if ! printf '%s' "$threads_json" | ruby -rjson -e '
     end
     exit 1
   end
-'; then
+' < "$threads_file"; then
   fail "PR #${pr_number} has unresolved actionable review threads"
 fi
 

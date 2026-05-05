@@ -389,8 +389,14 @@ defmodule SymphonyElixir.Orchestrator do
             Logger.warning("Issue failed handoff gate: #{issue_context(issue)} state=#{issue.state}; keeping active agent errors=#{inspect(errors)}")
 
             maybe_comment_handoff_failure(issue, errors)
-            maybe_resume_handoff_issue(issue)
-            refresh_running_issue_state(state, %{issue | state: Config.settings!().handoff.resume_state})
+
+            case maybe_resume_handoff_issue(issue) do
+              :ok ->
+                refresh_running_issue_state(state, %{issue | state: Config.settings!().handoff.resume_state})
+
+              {:error, _reason} ->
+                refresh_running_issue_state(state, issue)
+            end
         end
     end
   end
@@ -419,8 +425,12 @@ defmodule SymphonyElixir.Orchestrator do
     resume_state = Config.settings!().handoff.resume_state
 
     case Tracker.update_issue_state(issue_id, resume_state) do
-      :ok -> :ok
-      {:error, reason} -> Logger.warning("Failed to move issue back to #{resume_state}: #{inspect(reason)}")
+      :ok ->
+        :ok
+
+      {:error, reason} = error ->
+        Logger.warning("Failed to move issue back to #{resume_state}: #{inspect(reason)}")
+        error
     end
   end
 

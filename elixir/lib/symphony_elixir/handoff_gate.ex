@@ -5,7 +5,7 @@ defmodule SymphonyElixir.HandoffGate do
 
   require Logger
 
-  alias SymphonyElixir.{Config, Workspace}
+  alias SymphonyElixir.{Config, SSH, Workspace}
   alias SymphonyElixir.Linear.Issue
 
   @type worker_host :: String.t() | nil
@@ -49,49 +49,74 @@ defmodule SymphonyElixir.HandoffGate do
 
   defp validate_workspace(workspace_path, nil) when is_binary(workspace_path) do
     cond do
-      !File.dir?(workspace_path) -> {:error, "workspace does not exist: #{workspace_path}"}
-      !File.dir?(Path.join(workspace_path, ".git")) -> {:error, "workspace is not a git checkout: #{workspace_path}"}
-      true -> :ok
+      !File.dir?(workspace_path) ->
+        {:error, "workspace does not exist: #{workspace_path}"}
+
+      true ->
+        case run_git(workspace_path, ["rev-parse", "--is-inside-work-tree"], nil) do
+          {:ok, "true\n"} -> :ok
+          {:ok, output} -> {:error, "workspace is not a git checkout: #{workspace_path} (#{String.trim(output)})"}
+          {:error, reason} -> {:error, "workspace is not a git checkout: #{workspace_path} (#{inspect(reason)})"}
+        end
     end
   end
 
   defp validate_workspace(workspace_path, worker_host)
-       when is_binary(workspace_path) and is_binary(worker_host),
-       do: :ok
+       when is_binary(workspace_path) and is_binary(worker_host) do
+    case run_git(workspace_path, ["rev-parse", "--is-inside-work-tree"], worker_host) do
+      {:ok, "true\n"} -> :ok
+      {:ok, output} -> {:error, "remote workspace is not a git checkout: #{workspace_path} (#{String.trim(output)})"}
+      {:error, reason} -> {:error, "remote workspace is not a git checkout: #{workspace_path} (#{inspect(reason)})"}
+    end
+  end
 
   defp validate_workspace(_workspace_path, _worker_host), do: {:error, "workspace path is not available yet"}
 
   defp validate_git_clean(workspace_path, nil) when is_binary(workspace_path) do
-    case run_git(workspace_path, ["status", "--porcelain"]) do
+    case run_git(workspace_path, ["status", "--porcelain"], nil) do
       {:ok, ""} -> :ok
       {:ok, output} -> {:error, "git status is not clean:\n#{String.trim_trailing(output)}"}
       {:error, reason} -> {:error, "git status check failed: #{inspect(reason)}"}
     end
   end
 
-  defp validate_git_clean(_workspace_path, worker_host) when is_binary(worker_host), do: :ok
+  defp validate_git_clean(workspace_path, worker_host) when is_binary(workspace_path) and is_binary(worker_host) do
+    case run_git(workspace_path, ["status", "--porcelain"], worker_host) do
+      {:ok, ""} -> :ok
+      {:ok, output} -> {:error, "remote git status is not clean:\n#{String.trim_trailing(output)}"}
+      {:error, reason} -> {:error, "remote git status check failed: #{inspect(reason)}"}
+    end
+  end
+
   defp validate_git_clean(_workspace_path, _worker_host), do: :ok
 
   defp validate_git_pushed(workspace_path, nil) when is_binary(workspace_path) do
-    with {:ok, upstream} <- run_git(workspace_path, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"]),
-         {:ok, head} <- run_git(workspace_path, ["rev-parse", "HEAD"]),
-         {:ok, upstream_head} <- run_git(workspace_path, ["rev-parse", String.trim(upstream)]),
+    validate_git_pushed_for_worker(workspace_path, nil, "")
+  end
+
+  defp validate_git_pushed(workspace_path, worker_host) when is_binary(workspace_path) and is_binary(worker_host) do
+    validate_git_pushed_for_worker(workspace_path, worker_host, "remote ")
+  end
+
+  defp validate_git_pushed(_workspace_path, _worker_host), do: :ok
+
+  defp validate_git_pushed_for_worker(workspace_path, worker_host, prefix) do
+    with {:ok, upstream} <- run_git(workspace_path, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], worker_host),
+         {:ok, head} <- run_git(workspace_path, ["rev-parse", "HEAD"], worker_host),
+         {:ok, upstream_head} <- run_git(workspace_path, ["rev-parse", String.trim(upstream)], worker_host),
          true <- String.trim(head) == String.trim(upstream_head) do
       :ok
     else
       false ->
-        {:error, "local HEAD does not match its upstream branch"}
+        {:error, "#{prefix}local HEAD does not match its upstream branch"}
 
       {:error, {_output, _status}} ->
-        {:error, "branch has no readable upstream; commit and push before handoff"}
+        {:error, "#{prefix}branch has no readable upstream; commit and push before handoff"}
 
       {:error, reason} ->
-        {:error, "upstream check failed: #{inspect(reason)}"}
+        {:error, "#{prefix}upstream check failed: #{inspect(reason)}"}
     end
   end
-
-  defp validate_git_pushed(_workspace_path, worker_host) when is_binary(worker_host), do: :ok
-  defp validate_git_pushed(_workspace_path, _worker_host), do: :ok
 
   defp validate_custom_check(issue, workspace_path, worker_host) when is_binary(workspace_path) do
     case Workspace.run_handoff_check_hook(workspace_path, issue, worker_host) do
@@ -108,10 +133,24 @@ defmodule SymphonyElixir.HandoffGate do
 
   defp validate_custom_check(_issue, _workspace_path, _worker_host), do: :ok
 
-  defp run_git(workspace_path, args) do
+  defp run_git(workspace_path, args, nil) do
     case System.cmd("git", ["-C", workspace_path | args], stderr_to_stdout: true) do
       {output, 0} -> {:ok, output}
       result -> {:error, result}
+    end
+  rescue
+    error -> {:error, error}
+  end
+
+  defp run_git(workspace_path, args, worker_host) when is_binary(worker_host) do
+    command =
+      "cd #{shell_escape(workspace_path)} && git " <>
+        Enum.map_join(args, " ", &shell_escape/1)
+
+    case SSH.run(worker_host, command, stderr_to_stdout: true) do
+      {:ok, {output, 0}} -> {:ok, output}
+      {:ok, result} -> {:error, result}
+      {:error, reason} -> {:error, reason}
     end
   rescue
     error -> {:error, error}
@@ -122,8 +161,8 @@ defmodule SymphonyElixir.HandoffGate do
 
     with true <- File.dir?(workspace_path),
          :ok <- File.mkdir_p(checkpoint_dir),
-         {:ok, diff} <- run_git(workspace_path, ["diff", "--binary"]),
-         {:ok, staged_diff} <- run_git(workspace_path, ["diff", "--cached", "--binary"]) do
+         {:ok, diff} <- run_git(workspace_path, ["diff", "--binary"], nil),
+         {:ok, staged_diff} <- run_git(workspace_path, ["diff", "--cached", "--binary"], nil) do
       timestamp = DateTime.utc_now() |> DateTime.to_iso8601() |> String.replace(~r/[:.]/, "-")
       path = Path.join(checkpoint_dir, "#{timestamp}-handoff-gate.patch")
       body = checkpoint_body(errors, diff, staged_diff)
@@ -138,6 +177,41 @@ defmodule SymphonyElixir.HandoffGate do
   rescue
     error ->
       Logger.warning("Failed to write handoff checkpoint: #{Exception.message(error)}")
+  end
+
+  defp write_checkpoint(workspace_path, worker_host, errors)
+       when is_binary(workspace_path) and is_binary(worker_host) do
+    checkpoint_dir = Path.join([workspace_path, ".symphony", "checkpoints"])
+    timestamp = DateTime.utc_now() |> DateTime.to_iso8601() |> String.replace(~r/[:.]/, "-")
+    path = Path.join(checkpoint_dir, "#{timestamp}-handoff-gate.patch")
+
+    with {:ok, diff} <- run_git(workspace_path, ["diff", "--binary"], worker_host),
+         {:ok, staged_diff} <- run_git(workspace_path, ["diff", "--cached", "--binary"], worker_host) do
+      body = checkpoint_body(errors, diff, staged_diff)
+
+      if String.trim(body) != "" do
+        encoded = Base.encode64(body)
+
+        command =
+          "mkdir -p #{shell_escape(checkpoint_dir)} && printf %s #{shell_escape(encoded)} | base64 --decode > #{shell_escape(path)}"
+
+        case SSH.run(worker_host, command, stderr_to_stdout: true) do
+          {:ok, {_output, 0}} ->
+            Logger.info("Wrote remote handoff checkpoint patch worker_host=#{worker_host} path=#{path}")
+
+          {:ok, {output, status}} ->
+            Logger.warning("Failed to write remote handoff checkpoint status=#{status}: #{String.trim_trailing(output)}")
+
+          {:error, reason} ->
+            Logger.warning("Failed to write remote handoff checkpoint: #{inspect(reason)}")
+        end
+      end
+    else
+      _ -> :ok
+    end
+  rescue
+    error ->
+      Logger.warning("Failed to write remote handoff checkpoint: #{Exception.message(error)}")
   end
 
   defp write_checkpoint(_workspace_path, _worker_host, _errors), do: :ok
@@ -164,5 +238,9 @@ defmodule SymphonyElixir.HandoffGate do
     state_name
     |> String.trim()
     |> String.downcase()
+  end
+
+  defp shell_escape(value) when is_binary(value) do
+    "'" <> String.replace(value, "'", "'\"'\"'") <> "'"
   end
 end

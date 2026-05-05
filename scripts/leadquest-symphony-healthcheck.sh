@@ -42,9 +42,10 @@ pass "Linear auth query succeeded"
 
 [ -x "$CODEX_BIN" ] || fail "missing executable Codex app binary: $CODEX_BIN"
 codex_version="$("$CODEX_BIN" --version)"
+recommended_codex_version="${LEADQUEST_RECOMMENDED_CODEX_VERSION:-0.128.0-alpha.1}"
 case "$codex_version" in
-  *"0.128.0-alpha.1"*) pass "Codex binary version pinned: $codex_version" ;;
-  *) fail "unexpected Codex version: $codex_version" ;;
+  *"$recommended_codex_version"*) pass "Codex binary version matches recommended version: $codex_version" ;;
+  *) printf 'WARN: Codex version differs from recommended %s: %s\n' "$recommended_codex_version" "$codex_version" ;;
 esac
 
 "$CODEX_BIN" app-server --help >/dev/null
@@ -57,7 +58,8 @@ pass "GitHub gh publish path available"
 
 [ -x "$ROOT/scripts/leadquest-bootstrap-issue-branch.sh" ] || fail "LeadQuest branch bootstrap script is not executable"
 [ -x "$ROOT/scripts/leadquest-pr-handoff-check.sh" ] || fail "LeadQuest PR handoff check script is not executable"
-pass "LeadQuest bootstrap and handoff gate scripts are executable"
+[ -x "$ROOT/scripts/leadquest-record-push-marker.sh" ] || fail "LeadQuest push marker script is not executable"
+pass "LeadQuest bootstrap, push marker, and handoff gate scripts are executable"
 
 cd "$ELIXIR_DIR"
 symphony_probe="$(mise exec -- ./bin/symphony 2>&1 || true)"
@@ -69,5 +71,5 @@ pass "Symphony CLI available"
 if curl -sS --max-time 2 http://127.0.0.1:4040/api/v1/state >/dev/null 2>&1; then
   pass "Symphony dashboard API reachable at :4040"
 else
-  printf 'WARN: Symphony dashboard API is not currently running at :4040\n'
+  printf 'WARN: Symphony dashboard API is not currently running at :4040; no tickets will move until the runner is started\n'
 fi

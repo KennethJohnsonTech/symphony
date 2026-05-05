@@ -21,7 +21,30 @@ hooks:
     /Users/kennethjohnson/code/symphony/scripts/leadquest-bootstrap-issue-branch.sh "$(basename "$PWD")"
     pnpm install --frozen-lockfile
   before_run: |
-    if [ -d .git ]; then
+    if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      if [ -n "$(git status --porcelain)" ]; then
+        git_dir="$(git rev-parse --git-dir)"
+        case "$git_dir" in
+          /*) ;;
+          *) git_dir="$(pwd)/$git_dir" ;;
+        esac
+        checkpoint_dir="$git_dir/symphony-stale-workspaces"
+        mkdir -p "$checkpoint_dir"
+        timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+        {
+          printf '# Symphony stale workspace checkpoint\n\n'
+          printf 'Workspace: %s\n' "$PWD"
+          printf 'Issue: %s\n\n' "$(basename "$PWD")"
+          printf '## git status --porcelain\n\n'
+          git status --porcelain
+          printf '\n## Staged diff\n\n'
+          git diff --cached --binary
+          printf '\n## Working tree diff\n\n'
+          git diff --binary
+        } > "$checkpoint_dir/${timestamp}-before-run.patch"
+        printf 'Dirty Symphony workspace before run. Checkpoint written to %s\n' "$checkpoint_dir/${timestamp}-before-run.patch" >&2
+        exit 1
+      fi
       issue_id="$(basename "$PWD")"
       branch="codex/symphony-${issue_id}"
       current_branch="$(git branch --show-current)"
@@ -33,8 +56,10 @@ hooks:
         fi
       fi
     fi
+  after_run: |
+    /Users/kennethjohnson/code/symphony/scripts/leadquest-record-push-marker.sh
 agent:
-  max_concurrent_agents: 1
+  max_concurrent_agents: 2
   max_turns: 12
 handoff:
   review_states:

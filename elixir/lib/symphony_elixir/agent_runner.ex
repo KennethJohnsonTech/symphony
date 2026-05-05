@@ -141,6 +141,8 @@ defmodule SymphonyElixir.AgentRunner do
     - Resume from the current workspace and workpad state instead of restarting from scratch.
     - The original task instructions and prior turn context are already present in this thread, so do not restate them before acting.
     - Focus on the remaining ticket work and do not end the turn while the issue stays active unless you are truly blocked.
+    - Before moving the issue to a review or handoff state, rerun the configured handoff check from the workspace and resolve any reported checks, GitHub review threads, or push-state blockers.
+    - After every push, wait for hosted checks and GitHub Codex review stabilization before attempting handoff again.
     """
   end
 

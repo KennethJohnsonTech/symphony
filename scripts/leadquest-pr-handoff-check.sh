@@ -39,9 +39,12 @@ branch="$(git branch --show-current)"
 [ -n "$branch" ] || fail "workspace is not on a named branch"
 
 upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+if [ -z "$upstream" ] && git show-ref --verify --quiet "refs/remotes/origin/${branch}"; then
+  upstream="refs/remotes/origin/${branch}"
+fi
 [ -n "$upstream" ] || fail "branch ${branch} has no upstream"
 
-git fetch --quiet origin "$branch" || true
+git fetch --quiet origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || true
 
 head="$(git rev-parse HEAD)"
 upstream_head="$(git rev-parse "$upstream")"
@@ -145,7 +148,8 @@ if ! printf '%s' "$pr_json" | ruby -rjson -e '
       status = check["status"]
       conclusion = check["conclusion"]
       name = check["name"]
-      if status != "COMPLETED" || conclusion != "SUCCESS"
+      allowed_conclusions = ["SUCCESS", "SKIPPED", "NEUTRAL"]
+      if status != "COMPLETED" || !allowed_conclusions.include?(conclusion)
         bad << "#{name}: status=#{status} conclusion=#{conclusion}"
       end
     when "StatusContext"

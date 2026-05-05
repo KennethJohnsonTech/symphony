@@ -11,7 +11,11 @@ branch="$(git branch --show-current)"
 [ -n "$branch" ] || exit 0
 
 upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+if [ -z "$upstream" ] && git show-ref --verify --quiet "refs/remotes/origin/${branch}"; then
+  upstream="refs/remotes/origin/${branch}"
+fi
 [ -n "$upstream" ] || exit 0
+git fetch --quiet origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || true
 
 head="$(git rev-parse HEAD)"
 upstream_head="$(git rev-parse "$upstream" 2>/dev/null || true)"

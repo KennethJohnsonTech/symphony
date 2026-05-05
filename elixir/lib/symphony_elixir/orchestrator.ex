@@ -376,14 +376,36 @@ defmodule SymphonyElixir.Orchestrator do
       nil ->
         Logger.info("Issue moved to review state without a running entry: #{issue_context(issue)} state=#{issue.state}; stopping active agent")
 
-        terminate_running_issue(state, issue.id, false)
+        comment_issue_lifecycle(issue, "Symphony blocked: handoff was not validated", [
+          "The issue reached `#{issue.state}` without an active Symphony runner or workspace context.",
+          "The runner could not prove checks, review threads, pushed state, or completion evidence.",
+          "Moving the issue back to `#{Config.settings!().handoff.resume_state}` so Symphony can resume with visible status."
+        ])
+
+        case maybe_resume_handoff_issue(issue) do
+          :ok -> terminate_running_issue(state, issue.id, false)
+          {:error, _reason} -> state
+        end
 
       running_entry ->
         case HandoffGate.validate(issue, running_entry) do
           :ok ->
             Logger.info("Issue passed handoff gate: #{issue_context(issue)} state=#{issue.state}; stopping active agent")
 
-            terminate_running_issue(state, issue.id, false)
+            case comment_issue_lifecycle(issue, "Symphony complete: handoff gate passed", [
+                   "Ready for human review or merge.",
+                   "The configured handoff gate passed for the current workspace.",
+                   "No dirty workspace, unpushed branch, pending/failing checks, unstabilized Codex review, or unresolved actionable review thread was reported."
+                 ]) do
+              :ok ->
+                terminate_running_issue(state, issue.id, false)
+
+              {:error, _reason} ->
+                case maybe_resume_handoff_issue(issue) do
+                  :ok -> refresh_running_issue_state(state, %{issue | state: Config.settings!().handoff.resume_state})
+                  {:error, _resume_reason} -> refresh_running_issue_state(state, issue)
+                end
+            end
 
           {:error, errors} ->
             Logger.warning("Issue failed handoff gate: #{issue_context(issue)} state=#{issue.state}; keeping active agent errors=#{inspect(errors)}")
@@ -404,7 +426,7 @@ defmodule SymphonyElixir.Orchestrator do
   defp maybe_comment_handoff_failure(%Issue{id: issue_id}, errors) when is_binary(issue_id) do
     if Config.settings!().handoff.comment_on_failure do
       body = """
-      Symphony handoff gate blocked premature review handoff.
+      Symphony blocked: handoff gate failed.
 
       The active agent is being kept in the work loop and the issue is being moved back to `#{Config.settings!().handoff.resume_state}`.
 
@@ -435,6 +457,24 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp maybe_resume_handoff_issue(_issue), do: :ok
+
+  defp comment_issue_lifecycle(%Issue{id: issue_id}, title, lines)
+       when is_binary(issue_id) and is_binary(title) and is_list(lines) do
+    body =
+      ([title, ""] ++ lines)
+      |> Enum.join("\n")
+
+    case Tracker.create_comment(issue_id, body) do
+      :ok ->
+        :ok
+
+      {:error, reason} = error ->
+        Logger.warning("Failed to comment on Symphony lifecycle event: #{inspect(reason)}")
+        error
+    end
+  end
+
+  defp comment_issue_lifecycle(_issue, _title, _lines), do: :ok
 
   defp reconcile_missing_running_issue_ids(%State{} = state, requested_issue_ids, issues)
        when is_list(requested_issue_ids) and is_list(issues) do
@@ -766,6 +806,12 @@ defmodule SymphonyElixir.Orchestrator do
         ref = Process.monitor(pid)
 
         Logger.info("Dispatching issue to agent: #{issue_context(issue)} pid=#{inspect(pid)} attempt=#{inspect(attempt)} worker_host=#{worker_host || "local"}")
+
+        comment_issue_lifecycle(issue, "Symphony started review", [
+          "Worker: `#{worker_host || "local"}`.",
+          "Attempt: `#{normalize_retry_attempt(attempt)}`.",
+          "The issue is now in an active Symphony runner. Further status should be visible as completion, blocker, or handoff-gate feedback."
+        ])
 
         running =
           Map.put(state.running, issue.id, %{

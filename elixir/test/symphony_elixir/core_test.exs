@@ -356,7 +356,7 @@ defmodule SymphonyElixir.CoreTest do
       assert Process.alive?(agent_pid)
       assert_receive {:memory_tracker_state_update, ^issue_id, "In Progress"}
       assert_receive {:memory_tracker_comment, ^issue_id, body}
-      assert body =~ "handoff gate blocked"
+      assert body =~ "Symphony blocked: handoff gate failed"
       assert body =~ "git status is not clean"
 
       checkpoints = Path.wildcard(Path.join([workspace, ".symphony", "checkpoints", "*-handoff-gate.patch"]))
@@ -436,7 +436,7 @@ defmodule SymphonyElixir.CoreTest do
       assert updated_state.running[issue_id].issue.state == "In Review"
       assert Process.alive?(agent_pid)
       assert_receive {:memory_tracker_comment, ^issue_id, body}
-      assert body =~ "handoff gate blocked"
+      assert body =~ "Symphony blocked: handoff gate failed"
       refute_receive {:memory_tracker_state_update, ^issue_id, "In Progress"}, 100
     after
       Application.put_env(:symphony_elixir, :memory_tracker_recipient, previous_recipient)
@@ -452,6 +452,7 @@ defmodule SymphonyElixir.CoreTest do
         "symphony-elixir-handoff-gate-pass-#{System.unique_integer([:positive])}"
       )
 
+    previous_recipient = Application.get_env(:symphony_elixir, :memory_tracker_recipient)
     issue_id = "issue-handoff-pass"
     issue_identifier = "MT-778"
     workspace = Path.join(test_root, issue_identifier)
@@ -459,11 +460,14 @@ defmodule SymphonyElixir.CoreTest do
 
     try do
       write_workflow_file!(Workflow.workflow_file_path(),
+        tracker_kind: "memory",
         workspace_root: test_root,
         tracker_active_states: ["Todo", "In Progress"],
         tracker_terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate"],
         handoff_review_states: ["In Review"]
       )
+
+      Application.put_env(:symphony_elixir, :memory_tracker_recipient, self())
 
       File.mkdir_p!(workspace)
       System.cmd("git", ["init", "--bare", remote])
@@ -514,8 +518,137 @@ defmodule SymphonyElixir.CoreTest do
       refute Map.has_key?(updated_state.running, issue_id)
       refute MapSet.member?(updated_state.claimed, issue_id)
       refute Process.alive?(agent_pid)
+      assert_receive {:memory_tracker_comment, ^issue_id, body}
+      assert body =~ "Symphony complete: handoff gate passed"
+      assert body =~ "Ready for human review or merge"
     after
+      Application.put_env(:symphony_elixir, :memory_tracker_recipient, previous_recipient)
       File.rm_rf(test_root)
+    end
+  end
+
+  test "review handoff state resumes when completion comment cannot be written" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-handoff-comment-fail-#{System.unique_integer([:positive])}"
+      )
+
+    previous_recipient = Application.get_env(:symphony_elixir, :memory_tracker_recipient)
+    previous_comment_result = Application.get_env(:symphony_elixir, :memory_tracker_comment_result)
+    issue_id = "issue-handoff-comment-fail"
+    issue_identifier = "MT-782"
+    workspace = Path.join(test_root, issue_identifier)
+    remote = Path.join(test_root, "remote.git")
+
+    try do
+      write_workflow_file!(Workflow.workflow_file_path(),
+        tracker_kind: "memory",
+        workspace_root: test_root,
+        tracker_active_states: ["Todo", "In Progress"],
+        tracker_terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate"],
+        handoff_review_states: ["In Review"],
+        handoff_resume_state: "In Progress"
+      )
+
+      Application.put_env(:symphony_elixir, :memory_tracker_recipient, self())
+      Application.put_env(:symphony_elixir, :memory_tracker_comment_result, {:error, :comment_failed})
+
+      File.mkdir_p!(workspace)
+      System.cmd("git", ["init", "--bare", remote])
+      System.cmd("git", ["-C", workspace, "init", "-b", "main"])
+      System.cmd("git", ["-C", workspace, "config", "user.name", "Test User"])
+      System.cmd("git", ["-C", workspace, "config", "user.email", "test@example.com"])
+      File.write!(Path.join(workspace, "README.md"), "# clean\n")
+      System.cmd("git", ["-C", workspace, "add", "README.md"])
+      System.cmd("git", ["-C", workspace, "commit", "-m", "initial"])
+      System.cmd("git", ["-C", workspace, "remote", "add", "origin", remote])
+      System.cmd("git", ["-C", workspace, "push", "-u", "origin", "main"])
+
+      agent_pid =
+        spawn(fn ->
+          receive do
+            :stop -> :ok
+          end
+        end)
+
+      state = %Orchestrator.State{
+        running: %{
+          issue_id => %{
+            pid: agent_pid,
+            ref: nil,
+            identifier: issue_identifier,
+            issue: %Issue{id: issue_id, state: "In Progress", identifier: issue_identifier},
+            worker_host: nil,
+            workspace_path: workspace,
+            started_at: DateTime.utc_now()
+          }
+        },
+        claimed: MapSet.new([issue_id]),
+        codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+        retry_attempts: %{}
+      }
+
+      issue = %Issue{
+        id: issue_id,
+        identifier: issue_identifier,
+        state: "In Review",
+        title: "Review",
+        labels: []
+      }
+
+      updated_state = Orchestrator.reconcile_issue_states_for_test([issue], state)
+
+      assert Map.has_key?(updated_state.running, issue_id)
+      assert updated_state.running[issue_id].issue.state == "In Progress"
+      assert Process.alive?(agent_pid)
+      assert_receive {:memory_tracker_state_update, ^issue_id, "In Progress"}
+      refute_receive {:memory_tracker_comment, ^issue_id, _body}, 100
+    after
+      Application.put_env(:symphony_elixir, :memory_tracker_recipient, previous_recipient)
+      Application.put_env(:symphony_elixir, :memory_tracker_comment_result, previous_comment_result)
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "review handoff state without a running worker is made visible and resumed" do
+    previous_recipient = Application.get_env(:symphony_elixir, :memory_tracker_recipient)
+    issue_id = "issue-handoff-no-runner"
+
+    try do
+      write_workflow_file!(Workflow.workflow_file_path(),
+        tracker_kind: "memory",
+        tracker_active_states: ["Todo", "In Progress"],
+        tracker_terminal_states: ["Closed", "Cancelled", "Canceled", "Duplicate"],
+        handoff_review_states: ["In Review"],
+        handoff_resume_state: "In Progress"
+      )
+
+      Application.put_env(:symphony_elixir, :memory_tracker_recipient, self())
+
+      state = %Orchestrator.State{
+        running: %{},
+        claimed: MapSet.new([issue_id]),
+        codex_totals: %{input_tokens: 0, output_tokens: 0, total_tokens: 0, seconds_running: 0},
+        retry_attempts: %{}
+      }
+
+      issue = %Issue{
+        id: issue_id,
+        identifier: "MT-781",
+        state: "In Review",
+        title: "Review without runner",
+        labels: []
+      }
+
+      updated_state = Orchestrator.reconcile_issue_states_for_test([issue], state)
+
+      refute MapSet.member?(updated_state.claimed, issue_id)
+      assert_receive {:memory_tracker_comment, ^issue_id, body}
+      assert body =~ "Symphony blocked: handoff was not validated"
+      assert_receive {:memory_tracker_state_update, ^issue_id, "In Progress"}
+    after
+      Application.put_env(:symphony_elixir, :memory_tracker_recipient, previous_recipient)
     end
   end
 

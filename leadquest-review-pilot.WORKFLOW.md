@@ -110,6 +110,9 @@ LeadQuest repo rules:
 - Prefer ready-for-review PRs, not drafts.
 - Prefer local `git` and GitHub CLI (`gh`) for publishing. Do not use GitHub MCP file-update tools for existing repo branches.
 - Treat `In Review` as a final handoff/blocker state, not a progress state. Moving the Linear issue to `In Review` stops the active Symphony agent.
+- Maintain visible lifecycle status. Before review work starts, after pushes, while waiting on checks/reviews, when blocked, and when complete, leave a Linear comment and, when a PR URL is available, a PR comment.
+- Use these exact status prefixes so humans can scan the PR/Linear timeline: `Symphony started review`, `Symphony waiting`, `Symphony pushed`, `Symphony complete`, and `Symphony blocked`.
+- Do not move to `In Review` unless the Linear issue or PR already has a `Symphony complete` or `Symphony blocked` comment for the current latest commit/blocker.
 - Symphony enforces the `handoff.check` gate before allowing `In Review`; if the workspace is dirty, unpushed, has pending/failing checks, or has unresolved actionable review threads, the issue is moved back to `In Progress` and the same agent must continue.
 - Use browser QA only when the issue or PR changes user-facing UI, checkout/auth flows, responsive behavior, screenshots, or other behavior that static tests cannot prove.
 - For browser QA, prefer the repo's existing Expect commands:
@@ -164,7 +167,9 @@ Workflow:
 13. Review loop after each push:
    - Run a thread-aware GitHub review sweep with `gh api graphql` over `pullRequest.reviewThreads`.
    - If new automated Codex review threads appear after a push, evaluate them, fix valid in-scope issues, rerun targeted verification plus `pnpm preflight`, commit, push, and repeat.
+   - After each push, leave a `Symphony pushed` comment with commit SHA, verification commands/results, and what the next wait is checking.
    - After each push, wait for GitHub Codex to review the latest head commit or for the configured quiet period to elapse before attempting handoff.
+   - While checks or Codex review are pending, leave a `Symphony waiting` comment with pending check names or review status and the next poll expectation.
    - Do not move to `In Review` while any hosted check is pending/failing or while any actionable review thread is unresolved and non-outdated.
 14. Handoff gate before moving Linear to In Review:
    - No verification command is still running.
@@ -178,5 +183,6 @@ Workflow:
    - changes made
    - validation commands and results
    - remaining human decisions, if any
+   - a visible `Symphony complete` comment, or a visible `Symphony blocked` comment when human/product judgment is required
 
 Final message should be concise and evidence-based. Do not say the work is complete unless the requested validation actually passed.

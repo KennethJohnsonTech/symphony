@@ -10,6 +10,10 @@ command -v git >/dev/null 2>&1 || fail "git is required"
 command -v gh >/dev/null 2>&1 || fail "gh is required"
 command -v ruby >/dev/null 2>&1 || fail "ruby is required"
 
+codex_review_quiet_seconds="${LEADQUEST_PR_CODEX_REVIEW_QUIET_SECONDS:-900}"
+codex_review_wait_timeout_seconds="${LEADQUEST_PR_CODEX_REVIEW_WAIT_TIMEOUT_SECONDS:-1200}"
+codex_review_poll_seconds="${LEADQUEST_PR_CODEX_REVIEW_POLL_SECONDS:-30}"
+
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || fail "workspace is not a git worktree"
 
 status="$(git status --porcelain)"
@@ -32,7 +36,7 @@ if [ "$head" != "$upstream_head" ]; then
   fail "local HEAD ${head} does not match upstream ${upstream} ${upstream_head}"
 fi
 
-pr_json="$(gh pr view "$branch" --repo airfive-leadquest/leadquest-v3 --json number,url,headRefOid,statusCheckRollup)"
+pr_json="$(gh pr view "$branch" --repo airfive-leadquest/leadquest-v3 --json number,url,headRefOid,statusCheckRollup,reviews,commits)"
 pr_number="$(printf '%s' "$pr_json" | ruby -rjson -e 'puts JSON.parse(STDIN.read).fetch("number")')"
 pr_url="$(printf '%s' "$pr_json" | ruby -rjson -e 'puts JSON.parse(STDIN.read).fetch("url")')"
 pr_head="$(printf '%s' "$pr_json" | ruby -rjson -e 'puts JSON.parse(STDIN.read).fetch("headRefOid")')"
@@ -40,6 +44,77 @@ pr_head="$(printf '%s' "$pr_json" | ruby -rjson -e 'puts JSON.parse(STDIN.read).
 if [ "$pr_head" != "$head" ]; then
   fail "PR #${pr_number} head ${pr_head} does not match local HEAD ${head}"
 fi
+
+wait_for_codex_review_or_quiet_period() {
+  local started_at now elapsed review_status
+  started_at="$(date +%s)"
+
+  while true; do
+    pr_json="$(gh pr view "$branch" --repo airfive-leadquest/leadquest-v3 --json number,url,headRefOid,statusCheckRollup,reviews,commits)"
+    pr_head="$(printf '%s' "$pr_json" | ruby -rjson -e 'puts JSON.parse(STDIN.read).fetch("headRefOid")')"
+
+    if [ "$pr_head" != "$head" ]; then
+      fail "PR #${pr_number} head changed from ${head} to ${pr_head}; rerun from the latest branch state"
+    fi
+
+    review_status="$(
+      printf '%s' "$pr_json" | ruby -rjson -rtime -e '
+        pr = JSON.parse(STDIN.read)
+        head = pr.fetch("headRefOid")
+        head_prefix = head[0, 10]
+        quiet_seconds = Integer(ARGV.fetch(0))
+        commits = pr.fetch("commits", [])
+        head_commit = commits.find { |commit| commit["oid"] == head } || commits.last || {}
+        committed_at = head_commit["committedDate"] || head_commit["authoredDate"]
+        age_seconds = committed_at ? (Time.now.utc - Time.parse(committed_at)).to_i : 0
+
+        codex_review = pr.fetch("reviews", []).any? do |review|
+          author = review.dig("author", "login").to_s
+          reviewed_oid = review.dig("commit", "oid").to_s
+          body = review["body"].to_s
+          author == "chatgpt-codex-connector" &&
+            (reviewed_oid == head || body.include?(head_prefix))
+        end
+
+        if codex_review
+          puts "reviewed"
+        elsif age_seconds >= quiet_seconds
+          puts "quiet:#{age_seconds}"
+        else
+          puts "waiting:#{quiet_seconds - age_seconds}"
+        end
+      ' "$codex_review_quiet_seconds"
+    )"
+
+    case "$review_status" in
+      reviewed)
+        printf 'OK: GitHub Codex reviewed current head %s\n' "$head"
+        return 0
+        ;;
+      quiet:*)
+        printf 'OK: no GitHub Codex review found for current head %s, but quiet period elapsed (%ss >= %ss)\n' \
+          "$head" "${review_status#quiet:}" "$codex_review_quiet_seconds"
+        return 0
+        ;;
+      waiting:*)
+        now="$(date +%s)"
+        elapsed=$((now - started_at))
+        if [ "$elapsed" -ge "$codex_review_wait_timeout_seconds" ]; then
+          fail "timed out waiting for GitHub Codex review or quiet period on ${head}"
+        fi
+
+        printf 'Waiting for GitHub Codex review or quiet period on %s (%ss remaining, elapsed %ss/%ss)\n' \
+          "$head" "${review_status#waiting:}" "$elapsed" "$codex_review_wait_timeout_seconds"
+        sleep "$codex_review_poll_seconds"
+        ;;
+      *)
+        fail "unexpected Codex review stabilization status: ${review_status}"
+        ;;
+    esac
+  done
+}
+
+wait_for_codex_review_or_quiet_period
 
 if ! printf '%s' "$pr_json" | ruby -rjson -e '
   pr = JSON.parse(STDIN.read)

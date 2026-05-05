@@ -139,13 +139,14 @@ Workflow:
 13. Review loop after each push:
    - Run a thread-aware GitHub review sweep with `gh api graphql` over `pullRequest.reviewThreads`.
    - If new automated Codex review threads appear after a push, evaluate them, fix valid in-scope issues, rerun targeted verification plus `pnpm preflight`, commit, push, and repeat.
+   - After each push, wait for GitHub Codex to review the latest head commit or for the configured quiet period to elapse before attempting handoff.
    - Do not move to `In Review` while any hosted check is pending/failing or while any actionable review thread is unresolved and non-outdated.
 14. Handoff gate before moving Linear to In Review:
    - No verification command is still running.
    - `git status --short` is clean except for explicitly documented, intentionally uncommitted artifacts.
    - Code changes are committed and pushed, or this was a review-only/no-code task with a posted proof comment.
    - PR URL/branch, latest commit, validation, and remaining blockers are documented.
-   - `/Users/kennethjohnson/code/symphony/scripts/leadquest-pr-handoff-check.sh` passes from the workspace.
+   - `/Users/kennethjohnson/code/symphony/scripts/leadquest-pr-handoff-check.sh` passes from the workspace. This enforces clean/pushed git state, PR head match, GitHub Codex review stabilization for the latest commit, green checks, and no unresolved actionable review threads.
    - If a handoff attempt fails, inspect `.symphony/checkpoints/*-handoff-gate.patch` before resuming so no local work is lost.
 15. Move the issue to In Review only after the handoff gate passes, with:
    - PR/branch reviewed

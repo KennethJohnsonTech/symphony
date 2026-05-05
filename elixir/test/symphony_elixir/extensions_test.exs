@@ -350,6 +350,12 @@ defmodule SymphonyElixir.ExtensionsTest do
                  "state" => "In Progress",
                  "worker_host" => nil,
                  "workspace_path" => nil,
+                 "workspace_evidence" => %{"path" => nil, "exists" => false, "git" => nil},
+                 "completion_gate" => %{
+                   "state" => "needs_attention",
+                   "label" => "No workspace yet",
+                   "detail" => "Worker has not reported a workspace path"
+                 },
                  "session_id" => "thread-http",
                  "turn_count" => 7,
                  "last_event" => "notification",
@@ -367,7 +373,13 @@ defmodule SymphonyElixir.ExtensionsTest do
                  "due_at" => state_payload["retrying"] |> List.first() |> Map.fetch!("due_at"),
                  "error" => "boom",
                  "worker_host" => nil,
-                 "workspace_path" => nil
+                 "workspace_path" => nil,
+                 "workspace_evidence" => %{"path" => nil, "exists" => false, "git" => nil},
+                 "completion_gate" => %{
+                   "state" => "needs_attention",
+                   "label" => "Retrying after failure",
+                   "detail" => "boom"
+                 }
                }
              ],
              "codex_totals" => %{
@@ -388,7 +400,17 @@ defmodule SymphonyElixir.ExtensionsTest do
              "status" => "running",
              "workspace" => %{
                "path" => Path.join(Config.settings!().workspace.root, "MT-HTTP"),
-               "host" => nil
+               "host" => nil,
+               "evidence" => %{
+                 "path" => Path.join(Config.settings!().workspace.root, "MT-HTTP"),
+                 "exists" => false,
+                 "git" => nil
+               }
+             },
+             "completion_gate" => %{
+               "state" => "needs_attention",
+               "label" => "Workspace missing",
+               "detail" => Path.join(Config.settings!().workspace.root, "MT-HTTP")
              },
              "attempts" => %{"restart_count" => 0, "current_retry_attempt" => 0},
              "running" => %{
@@ -438,6 +460,55 @@ defmodule SymphonyElixir.ExtensionsTest do
 
     assert %{"queued" => true, "coalesced" => false, "operations" => ["poll", "reconcile"]} =
              json_response(conn, 202)
+  end
+
+  test "phoenix observability api exposes workspace git evidence and completion gates" do
+    workspace = init_git_workspace!()
+    File.write!(Path.join(workspace, "notes.txt"), "meaningful work\n")
+
+    snapshot =
+      static_snapshot()
+      |> Map.update!(:running, fn [entry] ->
+        [Map.put(entry, :workspace_path, workspace)]
+      end)
+
+    orchestrator_name = Module.concat(__MODULE__, :WorkspaceEvidenceOrchestrator)
+
+    {:ok, _pid} =
+      StaticOrchestrator.start_link(
+        name: orchestrator_name,
+        snapshot: snapshot,
+        refresh: :unavailable
+      )
+
+    start_test_endpoint(orchestrator: orchestrator_name, snapshot_timeout_ms: 50)
+
+    state_payload = json_response(get(build_conn(), "/api/v1/state"), 200)
+    running_entry = List.first(state_payload["running"])
+
+    assert running_entry["completion_gate"] == %{
+             "state" => "working",
+             "label" => "Working changes",
+             "detail" => "1 changed file"
+           }
+
+    assert %{
+             "path" => ^workspace,
+             "exists" => true,
+             "git" => %{
+               "available" => true,
+               "clean" => false,
+               "dirty_count" => 1,
+               "dirty_files" => dirty_files
+             }
+           } = running_entry["workspace_evidence"]
+
+    assert Enum.any?(dirty_files, &String.contains?(&1, "notes.txt"))
+
+    issue_payload = json_response(get(build_conn(), "/api/v1/MT-HTTP"), 200)
+
+    assert issue_payload["completion_gate"]["label"] == "Working changes"
+    assert issue_payload["workspace"]["evidence"]["git"]["dirty_count"] == 1
   end
 
   test "phoenix observability api preserves 405, 404, and unavailable behavior" do
@@ -559,8 +630,10 @@ defmodule SymphonyElixir.ExtensionsTest do
     assert html =~ "Runtime"
     assert html =~ "Live"
     assert html =~ "Offline"
-    assert html =~ "Copy ID"
+    assert html =~ "Copy session"
     assert html =~ "Codex update"
+    assert html =~ "Needs attention"
+    assert html =~ "No workspace yet"
     refute html =~ "data-runtime-clock="
     refute html =~ "setInterval(refreshRuntimeClocks"
     refute html =~ "Refresh now"
@@ -727,6 +800,21 @@ defmodule SymphonyElixir.ExtensionsTest do
       codex_totals: %{input_tokens: 4, output_tokens: 8, total_tokens: 12, seconds_running: 42.5},
       rate_limits: %{"primary" => %{"remaining" => 11}}
     }
+  end
+
+  defp init_git_workspace! do
+    workspace =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-workspace-evidence-#{System.unique_integer([:positive])}"
+      )
+
+    File.rm_rf!(workspace)
+    File.mkdir_p!(workspace)
+    on_exit(fn -> File.rm_rf!(workspace) end)
+
+    assert {_output, 0} = System.cmd("git", ["init"], cd: workspace, stderr_to_stdout: true)
+    workspace
   end
 
   defp wait_for_bound_port do

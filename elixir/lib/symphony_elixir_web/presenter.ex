@@ -61,14 +61,20 @@ defmodule SymphonyElixirWeb.Presenter do
   end
 
   defp issue_payload_body(issue_identifier, running, retry) do
+    workspace_path = workspace_path(issue_identifier, running, retry)
+    worker_host = workspace_host(running, retry)
+    workspace_evidence = workspace_evidence_payload(workspace_path, worker_host)
+
     %{
       issue_identifier: issue_identifier,
       issue_id: issue_id_from_entries(running, retry),
       status: issue_status(running, retry),
       workspace: %{
-        path: workspace_path(issue_identifier, running, retry),
-        host: workspace_host(running, retry)
+        path: workspace_path,
+        host: worker_host,
+        evidence: workspace_evidence
       },
+      completion_gate: completion_gate(running, retry, workspace_evidence),
       attempts: %{
         restart_count: restart_count(retry),
         current_retry_attempt: retry_attempt(retry)
@@ -97,12 +103,18 @@ defmodule SymphonyElixirWeb.Presenter do
   defp issue_status(_running, _retry), do: "running"
 
   defp running_entry_payload(entry) do
+    workspace_path = Map.get(entry, :workspace_path)
+    worker_host = Map.get(entry, :worker_host)
+    workspace_evidence = workspace_evidence_payload(workspace_path, worker_host)
+
     %{
       issue_id: entry.issue_id,
       issue_identifier: entry.identifier,
       state: entry.state,
-      worker_host: Map.get(entry, :worker_host),
-      workspace_path: Map.get(entry, :workspace_path),
+      worker_host: worker_host,
+      workspace_path: workspace_path,
+      workspace_evidence: workspace_evidence,
+      completion_gate: completion_gate(entry, nil, workspace_evidence),
       session_id: entry.session_id,
       turn_count: Map.get(entry, :turn_count, 0),
       last_event: entry.last_codex_event,
@@ -118,14 +130,20 @@ defmodule SymphonyElixirWeb.Presenter do
   end
 
   defp retry_entry_payload(entry) do
+    workspace_path = Map.get(entry, :workspace_path)
+    worker_host = Map.get(entry, :worker_host)
+    workspace_evidence = workspace_evidence_payload(workspace_path, worker_host)
+
     %{
       issue_id: entry.issue_id,
       issue_identifier: entry.identifier,
       attempt: entry.attempt,
       due_at: due_at_iso8601(entry.due_in_ms),
       error: entry.error,
-      worker_host: Map.get(entry, :worker_host),
-      workspace_path: Map.get(entry, :workspace_path)
+      worker_host: worker_host,
+      workspace_path: workspace_path,
+      workspace_evidence: workspace_evidence,
+      completion_gate: completion_gate(nil, entry, workspace_evidence)
     }
   end
 
@@ -240,6 +258,142 @@ defmodule SymphonyElixirWeb.Presenter do
 
   defp summarize_message(nil), do: nil
   defp summarize_message(message), do: StatusDashboard.humanize_codex_message(message)
+
+  defp completion_gate(_running, retry, _workspace_evidence) when not is_nil(retry) do
+    %{
+      state: "needs_attention",
+      label: "Retrying after failure",
+      detail: retry.error || "Waiting for the next retry window"
+    }
+  end
+
+  defp completion_gate(_running, _retry, %{path: nil}) do
+    %{
+      state: "needs_attention",
+      label: "No workspace yet",
+      detail: "Worker has not reported a workspace path"
+    }
+  end
+
+  defp completion_gate(_running, _retry, %{exists: false, path: path}) do
+    %{
+      state: "needs_attention",
+      label: "Workspace missing",
+      detail: path
+    }
+  end
+
+  defp completion_gate(_running, _retry, %{git: %{available: true, dirty_count: dirty_count}})
+       when dirty_count > 0 do
+    %{
+      state: "working",
+      label: "Working changes",
+      detail: "#{dirty_count} changed #{pluralize(dirty_count, "file")}"
+    }
+  end
+
+  defp completion_gate(_running, _retry, %{git: %{available: true, clean: true, head: head}}) do
+    %{
+      state: "validating",
+      label: "Workspace clean",
+      detail: "HEAD #{head || "unknown"}"
+    }
+  end
+
+  defp completion_gate(_running, _retry, %{git: %{available: false, reason: "remote_workspace"}}) do
+    %{
+      state: "running",
+      label: "Remote workspace",
+      detail: "Git evidence is not available from the local dashboard"
+    }
+  end
+
+  defp completion_gate(_running, _retry, _workspace_evidence) do
+    %{
+      state: "running",
+      label: "Running",
+      detail: "Waiting for workspace git evidence"
+    }
+  end
+
+  defp workspace_evidence_payload(path, worker_host) do
+    exists? = is_binary(path) and File.dir?(path)
+
+    %{
+      path: path,
+      exists: exists?,
+      git: git_evidence_payload(path, worker_host, exists?)
+    }
+  end
+
+  defp git_evidence_payload(_path, worker_host, _exists?) when is_binary(worker_host) do
+    %{available: false, reason: "remote_workspace"}
+  end
+
+  defp git_evidence_payload(_path, _worker_host, false), do: nil
+  defp git_evidence_payload(nil, _worker_host, _exists?), do: nil
+
+  defp git_evidence_payload(path, _worker_host, true) do
+    case git_command(path, ["rev-parse", "--is-inside-work-tree"]) do
+      {:ok, "true"} ->
+        status_lines = git_status_lines(path)
+        dirty_files = status_lines |> Enum.reject(&String.starts_with?(&1, "## ")) |> Enum.take(12)
+        dirty_count = length(dirty_files)
+
+        %{
+          available: true,
+          branch: git_value(path, ["branch", "--show-current"]),
+          head: git_value(path, ["rev-parse", "--short", "HEAD"]),
+          last_commit: git_value(path, ["log", "-1", "--pretty=%s"]),
+          status: Enum.find(status_lines, &String.starts_with?(&1, "## ")),
+          clean: dirty_count == 0,
+          dirty_count: dirty_count,
+          dirty_files: dirty_files
+        }
+
+      {:ok, _} ->
+        %{available: false, reason: "not_git_worktree"}
+
+      {:error, reason} ->
+        %{available: false, reason: reason}
+    end
+  end
+
+  defp git_status_lines(path) do
+    case git_command(path, ["status", "--short", "--branch"]) do
+      {:ok, output} -> String.split(output, "\n", trim: true)
+      {:error, _reason} -> []
+    end
+  end
+
+  defp git_value(path, args) do
+    case git_command(path, args) do
+      {:ok, ""} -> nil
+      {:ok, output} -> output
+      {:error, _reason} -> nil
+    end
+  end
+
+  defp git_command(path, args) do
+    case System.cmd("git", ["-C", path | args], stderr_to_stdout: true) do
+      {output, 0} -> {:ok, String.trim(output)}
+      {output, _status} -> {:error, output |> String.trim() |> summarize_git_error()}
+    end
+  rescue
+    _ -> {:error, "git_unavailable"}
+  end
+
+  defp summarize_git_error(""), do: "git_command_failed"
+
+  defp summarize_git_error(error) do
+    error
+    |> String.split("\n", trim: true)
+    |> List.first()
+    |> then(&(&1 || "git_command_failed"))
+  end
+
+  defp pluralize(1, word), do: word
+  defp pluralize(_count, word), do: word <> "s"
 
   defp unwrap_codex_message_payload(%{} = message) do
     cond do

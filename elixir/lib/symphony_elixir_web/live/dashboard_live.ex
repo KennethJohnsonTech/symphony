@@ -92,6 +92,12 @@ defmodule SymphonyElixirWeb.DashboardLive do
           </article>
 
           <article class="metric-card">
+            <p class="metric-label">Needs attention</p>
+            <p class="metric-value numeric"><%= attention_count(@payload) %></p>
+            <p class="metric-detail">Missing workspace, retry, or blocked evidence gates.</p>
+          </article>
+
+          <article class="metric-card">
             <p class="metric-label">Total tokens</p>
             <p class="metric-value numeric"><%= format_int(@payload.codex_totals.total_tokens) %></p>
             <p class="metric-detail numeric">
@@ -121,7 +127,7 @@ defmodule SymphonyElixirWeb.DashboardLive do
           <div class="section-header">
             <div>
               <h2 class="section-title">Running sessions</h2>
-              <p class="section-copy">Active issues, last known agent activity, and token usage.</p>
+              <p class="section-copy">Active issues, completion gate, workspace evidence, and last known agent activity.</p>
             </div>
           </div>
 
@@ -132,8 +138,8 @@ defmodule SymphonyElixirWeb.DashboardLive do
               <table class="data-table data-table-running">
                 <colgroup>
                   <col style="width: 12rem;" />
-                  <col style="width: 8rem;" />
-                  <col style="width: 7.5rem;" />
+                  <col style="width: 13rem;" />
+                  <col style="width: 18rem;" />
                   <col style="width: 8.5rem;" />
                   <col />
                   <col style="width: 10rem;" />
@@ -141,8 +147,8 @@ defmodule SymphonyElixirWeb.DashboardLive do
                 <thead>
                   <tr>
                     <th>Issue</th>
-                    <th>State</th>
-                    <th>Session</th>
+                    <th>Gate</th>
+                    <th>Workspace</th>
                     <th>Runtime / turns</th>
                     <th>Codex update</th>
                     <th>Tokens</th>
@@ -153,29 +159,51 @@ defmodule SymphonyElixirWeb.DashboardLive do
                     <td>
                       <div class="issue-stack">
                         <span class="issue-id"><%= entry.issue_identifier %></span>
+                        <span class={state_badge_class(entry.state)}>
+                          <%= entry.state %>
+                        </span>
                         <a class="issue-link" href={"/api/v1/#{entry.issue_identifier}"}>JSON details</a>
-                      </div>
-                    </td>
-                    <td>
-                      <span class={state_badge_class(entry.state)}>
-                        <%= entry.state %>
-                      </span>
-                    </td>
-                    <td>
-                      <div class="session-stack">
                         <%= if entry.session_id do %>
                           <button
                             type="button"
                             class="subtle-button"
-                            data-label="Copy ID"
+                            data-label="Copy session"
                             data-copy={entry.session_id}
                             onclick="navigator.clipboard.writeText(this.dataset.copy); this.textContent = 'Copied'; clearTimeout(this._copyTimer); this._copyTimer = setTimeout(() => { this.textContent = this.dataset.label }, 1200);"
                           >
-                            Copy ID
+                            Copy session
                           </button>
-                        <% else %>
-                          <span class="muted">n/a</span>
                         <% end %>
+                      </div>
+                    </td>
+                    <td>
+                      <div class="gate-stack">
+                        <span class={gate_badge_class(entry.completion_gate.state)}>
+                          <%= entry.completion_gate.label %>
+                        </span>
+                        <span class="muted"><%= entry.completion_gate.detail %></span>
+                      </div>
+                    </td>
+                    <td>
+                      <div class="workspace-stack">
+                        <%= if entry.workspace_evidence.git && entry.workspace_evidence.git.available do %>
+                          <span class="mono numeric">
+                            <%= entry.workspace_evidence.git.branch || "detached" %>@<%= entry.workspace_evidence.git.head || "unknown" %>
+                          </span>
+                          <span class="muted">
+                            <%= workspace_dirty_summary(entry.workspace_evidence.git) %>
+                          </span>
+                          <%= if entry.workspace_evidence.git.dirty_files != [] do %>
+                            <span class="muted workspace-files">
+                              <%= Enum.join(entry.workspace_evidence.git.dirty_files, ", ") %>
+                            </span>
+                          <% end %>
+                        <% else %>
+                          <span class="muted"><%= workspace_evidence_summary(entry.workspace_evidence) %></span>
+                        <% end %>
+                        <span class="muted workspace-path" title={entry.workspace_evidence.path || "n/a"}>
+                          <%= entry.workspace_evidence.path || "n/a" %>
+                        </span>
                       </div>
                     </td>
                     <td class="numeric"><%= format_runtime_and_turns(entry.started_at, entry.turn_count, @now) %></td>
@@ -320,6 +348,39 @@ defmodule SymphonyElixirWeb.DashboardLive do
       true -> base
     end
   end
+
+  defp gate_badge_class(state) do
+    base = "gate-badge"
+
+    case to_string(state) do
+      "needs_attention" -> "#{base} gate-badge-danger"
+      "working" -> "#{base} gate-badge-working"
+      "validating" -> "#{base} gate-badge-validating"
+      _ -> base
+    end
+  end
+
+  defp attention_count(payload) do
+    payload.running
+    |> Enum.concat(payload.retrying)
+    |> Enum.count(&(get_in(&1, [:completion_gate, :state]) == "needs_attention"))
+  end
+
+  defp workspace_dirty_summary(%{clean: true}), do: "clean"
+
+  defp workspace_dirty_summary(%{dirty_count: dirty_count}) when is_integer(dirty_count) do
+    "#{dirty_count} changed #{pluralize(dirty_count, "file")}"
+  end
+
+  defp workspace_dirty_summary(_git), do: "unknown status"
+
+  defp workspace_evidence_summary(%{git: %{available: false, reason: reason}}), do: reason
+  defp workspace_evidence_summary(%{path: nil}), do: "No workspace path reported"
+  defp workspace_evidence_summary(%{exists: false}), do: "Workspace path does not exist"
+  defp workspace_evidence_summary(_evidence), do: "Git evidence unavailable"
+
+  defp pluralize(1, word), do: word
+  defp pluralize(_count, word), do: word <> "s"
 
   defp schedule_runtime_tick do
     Process.send_after(self(), :runtime_tick, @runtime_tick_ms)

@@ -306,7 +306,7 @@ pre,
 
 .data-table-running {
   table-layout: fixed;
-  min-width: 980px;
+  min-width: 1120px;
 }
 
 .data-table th {
@@ -329,10 +329,16 @@ pre,
 .issue-stack,
 .session-stack,
 .detail-stack,
-.token-stack {
+.token-stack,
+.gate-stack,
+.workspace-stack {
   display: grid;
   gap: 0.24rem;
   min-width: 0;
+}
+
+.workspace-stack {
+  gap: 0.3rem;
 }
 
 .event-text {
@@ -383,6 +389,39 @@ pre,
   color: var(--danger);
 }
 
+.gate-badge {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  min-height: 1.85rem;
+  padding: 0.3rem 0.68rem;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--card-muted);
+  color: var(--ink);
+  font-size: 0.8rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.gate-badge-working {
+  background: #fff7e8;
+  border-color: #f1d8a6;
+  color: #8a5a00;
+}
+
+.gate-badge-validating {
+  background: var(--accent-soft);
+  border-color: rgba(16, 163, 127, 0.18);
+  color: var(--accent-ink);
+}
+
+.gate-badge-danger {
+  background: var(--danger-soft);
+  border-color: #f6d3cf;
+  color: var(--danger);
+}
+
 .issue-id {
   font-weight: 600;
   letter-spacing: -0.01em;
@@ -391,6 +430,18 @@ pre,
 .issue-link {
   color: var(--muted);
   font-size: 0.86rem;
+}
+
+.workspace-path,
+.workspace-files {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-files {
+  font-size: 0.84rem;
 }
 
 .muted {

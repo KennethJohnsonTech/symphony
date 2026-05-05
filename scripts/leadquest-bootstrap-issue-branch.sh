@@ -52,7 +52,7 @@ if [ -n "$branch" ]; then
     git switch "$branch"
     git reset --hard "origin/${branch}"
   else
-    git switch --track -c "$branch" "origin/${branch}"
+    git switch -c "$branch" "origin/${branch}"
   fi
   git branch --set-upstream-to "origin/${branch}" "$branch"
 else

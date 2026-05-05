@@ -110,6 +110,7 @@ LeadQuest repo rules:
 - Prefer ready-for-review PRs, not drafts.
 - Prefer local `git` and GitHub CLI (`gh`) for publishing. Do not use GitHub MCP file-update tools for existing repo branches.
 - Treat `In Review` as a final handoff/blocker state, not a progress state. Moving the Linear issue to `In Review` stops the active Symphony agent.
+- Treat `Done` as the post-merge closure state for PR-backed review tickets. After a linked PR merges, add a Linear comment with the PR URL, merge timestamp, and merge commit, then move the issue from `In Review` to `Done`.
 - Maintain visible lifecycle status. Before review work starts, after pushes, while waiting on checks/reviews, when blocked, and when complete, leave a Linear comment and, when a PR URL is available, a PR comment.
 - Use these exact status prefixes so humans can scan the PR/Linear timeline: `Symphony started review`, `Symphony waiting`, `Symphony pushed`, `Symphony complete`, and `Symphony blocked`.
 - Do not move to `In Review` unless the Linear issue or PR already has a `Symphony complete` or `Symphony blocked` comment for the current latest commit/blocker.
@@ -185,5 +186,10 @@ Workflow:
    - validation commands and results
    - remaining human decisions, if any
    - a visible `Symphony complete` comment, or a visible `Symphony blocked` comment when human/product judgment is required
+16. After the linked PR is merged:
+   - Confirm the GitHub PR state is `MERGED`.
+   - Add a final Linear comment with the PR URL, merge timestamp, and merge commit.
+   - Move the Linear issue to `Done`.
+   - If a `Symphony blocked` comment documented a process/tooling problem that still exists after merge, create or update a separate follow-up issue for that problem instead of leaving the merged PR ticket open.
 
 Final message should be concise and evidence-based. Do not say the work is complete unless the requested validation actually passed.

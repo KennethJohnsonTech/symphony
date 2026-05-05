@@ -458,13 +458,19 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp maybe_resume_handoff_issue(_issue), do: :ok
 
-  defp comment_issue_lifecycle(%Issue{id: issue_id}, title, lines)
+  defp comment_issue_lifecycle(%Issue{id: issue_id} = issue, title, lines)
        when is_binary(issue_id) and is_binary(title) and is_list(lines) do
     body =
       ([title, ""] ++ lines)
       |> Enum.join("\n")
 
-    case Tracker.create_comment(issue_id, body) do
+    result =
+      with :ok <- Tracker.create_comment(issue_id, body),
+           :ok <- comment_github_pr_lifecycle(issue, body) do
+        :ok
+      end
+
+    case result do
       :ok ->
         :ok
 
@@ -475,6 +481,40 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp comment_issue_lifecycle(_issue, _title, _lines), do: :ok
+
+  defp comment_github_pr_lifecycle(%Issue{} = issue, body) when is_binary(body) do
+    case github_pr_from_issue(issue) do
+      {repo, number} ->
+        case System.cmd("gh", ["pr", "comment", number, "--repo", repo, "--body", body], stderr_to_stdout: true) do
+          {_output, 0} ->
+            :ok
+
+          {output, status} ->
+            {:error, {:github_pr_comment_failed, status, String.trim_trailing(output)}}
+        end
+
+      nil ->
+        :ok
+    end
+  rescue
+    error -> {:error, {:github_pr_comment_failed, Exception.message(error)}}
+  end
+
+  defp comment_github_pr_lifecycle(_issue, _body), do: :ok
+
+  defp github_pr_from_issue(%Issue{} = issue) do
+    [issue.description, issue.url]
+    |> Enum.find_value(&github_pr_from_text/1)
+  end
+
+  defp github_pr_from_text(text) when is_binary(text) do
+    case Regex.run(~r{https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)}, text) do
+      [_match, repo, number] -> {repo, number}
+      _ -> nil
+    end
+  end
+
+  defp github_pr_from_text(_text), do: nil
 
   defp reconcile_missing_running_issue_ids(%State{} = state, requested_issue_ids, issues)
        when is_list(requested_issue_ids) and is_list(issues) do

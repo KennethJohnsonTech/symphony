@@ -134,14 +134,7 @@ defmodule SymphonyElixir.Orchestrator do
             :normal ->
               Logger.info("Agent task completed for issue_id=#{issue_id} session_id=#{session_id}; scheduling active-state continuation check")
 
-              state
-              |> complete_issue(issue_id)
-              |> schedule_issue_retry(issue_id, 1, %{
-                identifier: running_entry.identifier,
-                delay_type: :continuation,
-                worker_host: Map.get(running_entry, :worker_host),
-                workspace_path: Map.get(running_entry, :workspace_path)
-              })
+              schedule_normal_completion_retry(state, issue_id, running_entry)
 
             _ ->
               Logger.warning("Agent task exited for issue_id=#{issue_id} session_id=#{session_id} reason=#{inspect(reason)}; scheduling retry")
@@ -924,6 +917,36 @@ defmodule SymphonyElixir.Orchestrator do
     }
   end
 
+  defp schedule_normal_completion_retry(%State{} = state, issue_id, running_entry) do
+    case passive_handoff_transition(running_entry) do
+      :ready ->
+        state
+        |> complete_issue(issue_id)
+        |> complete_passive_handoff(issue_id, running_entry)
+
+      {:wait, errors} ->
+        state
+        |> complete_issue(issue_id)
+        |> schedule_issue_retry(issue_id, 1, %{
+          identifier: running_entry.identifier,
+          delay_type: :passive_wait,
+          error: passive_handoff_wait_error(errors),
+          worker_host: Map.get(running_entry, :worker_host),
+          workspace_path: Map.get(running_entry, :workspace_path)
+        })
+
+      :needs_agent ->
+        state
+        |> complete_issue(issue_id)
+        |> schedule_issue_retry(issue_id, 1, %{
+          identifier: running_entry.identifier,
+          delay_type: :continuation,
+          worker_host: Map.get(running_entry, :worker_host),
+          workspace_path: Map.get(running_entry, :workspace_path)
+        })
+    end
+  end
+
   defp schedule_issue_retry(%State{} = state, issue_id, attempt, metadata)
        when is_binary(issue_id) and is_map(metadata) do
     previous_retry = Map.get(state.retry_attempts, issue_id, %{attempt: 0})
@@ -936,6 +959,7 @@ defmodule SymphonyElixir.Orchestrator do
     error = pick_retry_error(previous_retry, metadata)
     worker_host = pick_retry_worker_host(previous_retry, metadata)
     workspace_path = pick_retry_workspace_path(previous_retry, metadata)
+    delay_type = pick_retry_delay_type(previous_retry, metadata)
 
     if is_reference(old_timer) do
       Process.cancel_timer(old_timer)
@@ -958,7 +982,8 @@ defmodule SymphonyElixir.Orchestrator do
             identifier: identifier,
             error: error,
             worker_host: worker_host,
-            workspace_path: workspace_path
+            workspace_path: workspace_path,
+            delay_type: delay_type
           })
     }
   end
@@ -970,7 +995,8 @@ defmodule SymphonyElixir.Orchestrator do
           identifier: Map.get(retry_entry, :identifier),
           error: Map.get(retry_entry, :error),
           worker_host: Map.get(retry_entry, :worker_host),
-          workspace_path: Map.get(retry_entry, :workspace_path)
+          workspace_path: Map.get(retry_entry, :workspace_path),
+          delay_type: Map.get(retry_entry, :delay_type)
         }
 
         {:ok, attempt, metadata, %{state | retry_attempts: Map.delete(state.retry_attempts, issue_id)}}
@@ -1025,6 +1051,40 @@ defmodule SymphonyElixir.Orchestrator do
     {:noreply, release_issue_claim(state, issue_id)}
   end
 
+  defp handle_passive_handoff_retry(%State{} = state, %Issue{} = issue, attempt, metadata) do
+    running_entry = %{
+      issue: issue,
+      identifier: issue.identifier,
+      worker_host: metadata[:worker_host],
+      workspace_path: metadata[:workspace_path]
+    }
+
+    case passive_handoff_transition(running_entry) do
+      :ready ->
+        Logger.info("Passive handoff gate passed for #{issue_context(issue)}; completing handoff without launching Codex")
+        {:noreply, complete_passive_handoff(state, issue.id, running_entry)}
+
+      {:wait, errors} ->
+        Logger.info("Passive handoff still waiting for #{issue_context(issue)}; keeping Codex idle")
+
+        {:noreply,
+         schedule_issue_retry(
+           state,
+           issue.id,
+           attempt + 1,
+           Map.merge(metadata, %{
+             identifier: issue.identifier,
+             delay_type: :passive_wait,
+             error: passive_handoff_wait_error(errors)
+           })
+         )}
+
+      :needs_agent ->
+        Logger.info("Passive handoff wait needs agent attention for #{issue_context(issue)}; resuming Codex")
+        {:noreply, dispatch_issue(state, issue, attempt, metadata[:worker_host])}
+    end
+  end
+
   defp cleanup_issue_workspace(identifier, worker_host \\ nil)
 
   defp cleanup_issue_workspace(identifier, worker_host) when is_binary(identifier) do
@@ -1055,35 +1115,129 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp handle_active_retry(state, issue, attempt, metadata) do
-    if retry_candidate_issue?(issue, terminal_state_set()) and
-         dispatch_slots_available?(issue, state) and
-         worker_slots_available?(state, metadata[:worker_host]) do
-      {:noreply, dispatch_issue(state, issue, attempt, metadata[:worker_host])}
-    else
-      Logger.debug("No available slots for retrying #{issue_context(issue)}; retrying again")
+    cond do
+      metadata[:delay_type] == :passive_wait ->
+        handle_passive_handoff_retry(state, issue, attempt, metadata)
 
-      {:noreply,
-       schedule_issue_retry(
-         state,
-         issue.id,
-         attempt + 1,
-         Map.merge(metadata, %{
-           identifier: issue.identifier,
-           error: "no available orchestrator slots"
-         })
-       )}
+      retry_candidate_issue?(issue, terminal_state_set()) and
+        dispatch_slots_available?(issue, state) and
+          worker_slots_available?(state, metadata[:worker_host]) ->
+        {:noreply, dispatch_issue(state, issue, attempt, metadata[:worker_host])}
+
+      true ->
+        Logger.debug("No available slots for retrying #{issue_context(issue)}; retrying again")
+
+        {:noreply,
+         schedule_issue_retry(
+           state,
+           issue.id,
+           attempt + 1,
+           Map.merge(metadata, %{
+             identifier: issue.identifier,
+             error: "no available orchestrator slots"
+           })
+         )}
     end
   end
+
+  defp passive_handoff_transition(%{issue: %Issue{} = issue} = running_entry) do
+    if passive_handoff_enabled?() do
+      case HandoffGate.validate(issue, running_entry) do
+        :ok ->
+          :ready
+
+        {:error, errors} ->
+          if passive_handoff_wait_errors?(errors) do
+            {:wait, errors}
+          else
+            :needs_agent
+          end
+      end
+    else
+      :needs_agent
+    end
+  end
+
+  defp passive_handoff_transition(_running_entry), do: :needs_agent
+
+  defp passive_handoff_enabled? do
+    handoff = Config.settings!().handoff
+
+    Enum.any?(handoff.review_states, &(is_binary(&1) and String.trim(&1) != "")) and
+      is_binary(handoff.check) and String.trim(handoff.check) != ""
+  end
+
+  defp passive_handoff_wait_errors?(errors) when is_list(errors) do
+    Enum.any?(errors, &passive_handoff_wait_error?/1)
+  end
+
+  defp passive_handoff_wait_errors?(_errors), do: false
+
+  defp passive_handoff_wait_error?(error) do
+    text = to_string(error)
+
+    String.contains?(text, "status=IN_PROGRESS") ||
+      String.contains?(text, "status=PENDING") ||
+      String.contains?(text, "state=PENDING") ||
+      String.contains?(text, "Waiting for GitHub Codex review") ||
+      String.contains?(text, "timed out waiting for GitHub Codex review")
+  end
+
+  defp passive_handoff_wait_error(errors) when is_list(errors) do
+    "passive handoff wait: " <> Enum.map_join(errors, "\n", &to_string/1)
+  end
+
+  defp passive_handoff_wait_error(error), do: "passive handoff wait: #{inspect(error)}"
+
+  defp complete_passive_handoff(%State{} = state, issue_id, running_entry) when is_binary(issue_id) do
+    issue = Map.get(running_entry, :issue)
+
+    if match?(%Issue{}, issue) do
+      case comment_issue_lifecycle(issue, "Symphony complete: handoff gate passed", [
+             "The configured handoff gate passed for the current workspace.",
+             "Ready for human review or merge.",
+             "No dirty workspace, unpushed branch, pending/failing checks, unstabilized Codex review, or unresolved actionable review thread was reported."
+           ]) do
+        :ok ->
+          move_passive_handoff_to_review(issue)
+
+        {:error, reason} ->
+          Logger.warning("Failed to post passive handoff completion for #{issue_context(issue)}: #{inspect(reason)}")
+      end
+    end
+
+    release_issue_claim(state, issue_id)
+  end
+
+  defp move_passive_handoff_to_review(%Issue{id: issue_id}) when is_binary(issue_id) do
+    case Config.settings!().handoff.review_states do
+      [review_state | _] when is_binary(review_state) and review_state != "" ->
+        case Tracker.update_issue_state(issue_id, review_state) do
+          :ok -> :ok
+          {:error, reason} -> Logger.warning("Failed to move passive handoff issue to #{review_state}: #{inspect(reason)}")
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp move_passive_handoff_to_review(_issue), do: :ok
 
   defp release_issue_claim(%State{} = state, issue_id) do
     %{state | claimed: MapSet.delete(state.claimed, issue_id)}
   end
 
   defp retry_delay(attempt, metadata) when is_integer(attempt) and attempt > 0 and is_map(metadata) do
-    if metadata[:delay_type] == :continuation and attempt == 1 do
-      @continuation_retry_delay_ms
-    else
-      failure_retry_delay(attempt)
+    cond do
+      metadata[:delay_type] == :passive_wait ->
+        Config.settings!().polling.interval_ms
+
+      metadata[:delay_type] == :continuation and attempt == 1 ->
+        @continuation_retry_delay_ms
+
+      true ->
+        failure_retry_delay(attempt)
     end
   end
 
@@ -1116,6 +1270,10 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp pick_retry_workspace_path(previous_retry, metadata) do
     metadata[:workspace_path] || Map.get(previous_retry, :workspace_path)
+  end
+
+  defp pick_retry_delay_type(previous_retry, metadata) do
+    metadata[:delay_type] || Map.get(previous_retry, :delay_type)
   end
 
   defp maybe_put_runtime_value(running_entry, _key, nil), do: running_entry

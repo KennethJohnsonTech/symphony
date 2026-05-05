@@ -955,6 +955,186 @@ defmodule SymphonyElixir.CoreTest do
     assert_due_in_range(due_at_ms, 500, 1_100)
   end
 
+  test "normal worker exit with pending handoff check schedules passive wait instead of immediate continuation" do
+    issue_id = "issue-passive-wait"
+    ref = make_ref()
+    orchestrator_name = Module.concat(__MODULE__, :PassiveWaitOrchestrator)
+
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-passive-wait-#{System.unique_integer([:positive])}"
+      )
+
+    try do
+      workspace = Path.join(test_root, "workspace")
+      remote = Path.join(test_root, "remote.git")
+      handoff_check = Path.join(test_root, "handoff-check.sh")
+
+      File.mkdir_p!(test_root)
+      System.cmd("git", ["init", "--bare", remote])
+      System.cmd("git", ["clone", remote, workspace])
+      System.cmd("git", ["-C", workspace, "config", "user.name", "Test User"])
+      System.cmd("git", ["-C", workspace, "config", "user.email", "test@example.com"])
+      File.write!(Path.join(workspace, "README.md"), "# test")
+      System.cmd("git", ["-C", workspace, "add", "README.md"])
+      System.cmd("git", ["-C", workspace, "commit", "-m", "initial"])
+      System.cmd("git", ["-C", workspace, "push", "-u", "origin", "HEAD"])
+
+      File.write!(handoff_check, """
+      #!/bin/sh
+      printf '%s\\n' 'build: status=IN_PROGRESS conclusion=' >&2
+      printf '%s\\n' 'FAIL: PR #123 has pending or failing checks' >&2
+      exit 1
+      """)
+
+      File.chmod!(handoff_check, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        handoff_check: handoff_check,
+        handoff_review_states: ["In Review"],
+        poll_interval_ms: 30_000
+      )
+
+      {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+      on_exit(fn ->
+        if Process.alive?(pid) do
+          Process.exit(pid, :normal)
+        end
+      end)
+
+      initial_state = :sys.get_state(pid)
+
+      running_entry = %{
+        pid: self(),
+        ref: ref,
+        identifier: "MT-559",
+        issue: %Issue{id: issue_id, identifier: "MT-559", state: "In Progress"},
+        worker_host: nil,
+        workspace_path: workspace,
+        started_at: DateTime.utc_now()
+      }
+
+      :sys.replace_state(pid, fn _ ->
+        initial_state
+        |> Map.put(:running, %{issue_id => running_entry})
+        |> Map.put(:claimed, MapSet.new([issue_id]))
+        |> Map.put(:retry_attempts, %{})
+      end)
+
+      send(pid, {:DOWN, ref, :process, self(), :normal})
+      Process.sleep(50)
+      state = :sys.get_state(pid)
+
+      retry = Map.fetch!(state.retry_attempts, issue_id)
+      assert retry.delay_type == :passive_wait
+      assert retry.error =~ "passive handoff wait"
+      assert retry.error =~ "build: status=IN_PROGRESS"
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "passive wait retry completes handoff without launching another agent when gate passes" do
+    issue_id = "issue-passive-ready"
+    orchestrator_name = Module.concat(__MODULE__, :PassiveReadyOrchestrator)
+
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-passive-ready-#{System.unique_integer([:positive])}"
+      )
+
+    try do
+      workspace = Path.join(test_root, "workspace")
+      remote = Path.join(test_root, "remote.git")
+      handoff_check = Path.join(test_root, "handoff-check.sh")
+
+      File.mkdir_p!(test_root)
+      System.cmd("git", ["init", "--bare", remote])
+      System.cmd("git", ["clone", remote, workspace])
+      System.cmd("git", ["-C", workspace, "config", "user.name", "Test User"])
+      System.cmd("git", ["-C", workspace, "config", "user.email", "test@example.com"])
+      File.write!(Path.join(workspace, "README.md"), "# test")
+      System.cmd("git", ["-C", workspace, "add", "README.md"])
+      System.cmd("git", ["-C", workspace, "commit", "-m", "initial"])
+      System.cmd("git", ["-C", workspace, "push", "-u", "origin", "HEAD"])
+
+      File.write!(handoff_check, """
+      #!/bin/sh
+      exit 0
+      """)
+
+      File.chmod!(handoff_check, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        tracker_kind: "memory",
+        handoff_check: handoff_check,
+        handoff_review_states: ["In Review"]
+      )
+
+      Application.put_env(:symphony_elixir, :memory_tracker_issues, [
+        %Issue{
+          id: issue_id,
+          identifier: "MT-560",
+          title: "Complete passive wait",
+          state: "In Progress",
+          assigned_to_worker: true
+        }
+      ])
+
+      parent = self()
+      Application.put_env(:symphony_elixir, :memory_tracker_recipient, parent)
+
+      {:ok, pid} = Orchestrator.start_link(name: orchestrator_name)
+
+      on_exit(fn ->
+        if Process.alive?(pid) do
+          Process.exit(pid, :normal)
+        end
+      end)
+
+      initial_state = :sys.get_state(pid)
+      retry_token = make_ref()
+
+      :sys.replace_state(pid, fn _ ->
+        %{
+          initial_state
+          | claimed: MapSet.new([issue_id]),
+            retry_attempts: %{
+              issue_id => %{
+                attempt: 1,
+                retry_token: retry_token,
+                timer_ref: nil,
+                due_at_ms: System.monotonic_time(:millisecond),
+                identifier: "MT-560",
+                error: "passive handoff wait: checks pending",
+                worker_host: nil,
+                workspace_path: workspace,
+                delay_type: :passive_wait
+              }
+            }
+        }
+      end)
+
+      send(pid, {:retry_issue, issue_id, retry_token})
+      Process.sleep(100)
+      state = :sys.get_state(pid)
+
+      refute Map.has_key?(state.running, issue_id)
+      refute MapSet.member?(state.claimed, issue_id)
+      refute Map.has_key?(state.retry_attempts, issue_id)
+      assert_receive {:memory_tracker_comment, ^issue_id, body}
+      assert body =~ "Symphony complete: handoff gate passed"
+      assert_receive {:memory_tracker_state_update, ^issue_id, "In Review"}
+    after
+      Application.delete_env(:symphony_elixir, :memory_tracker_issues)
+      Application.delete_env(:symphony_elixir, :memory_tracker_recipient)
+      File.rm_rf(test_root)
+    end
+  end
+
   test "abnormal worker exit increments retry attempt progressively" do
     issue_id = "issue-crash"
     ref = make_ref()

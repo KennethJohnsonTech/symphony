@@ -11,6 +11,7 @@ require_linear_api_key
 "$ROOT/scripts/leadquest-symphony-healthcheck.sh"
 
 cd "$ELIXIR_DIR"
+mise exec -- mix escript.build
 exec mise exec -- ./bin/symphony \
   --i-understand-that-this-will-be-running-without-the-usual-guardrails \
   "$WORKFLOW" \

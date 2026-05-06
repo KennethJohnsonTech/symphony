@@ -688,6 +688,75 @@ defmodule SymphonyElixir.CoreTest do
     end
   end
 
+  test "handoff gate treats missing upstream as non-blocking when linked PR is merged" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-handoff-merged-missing-upstream-#{System.unique_integer([:positive])}"
+      )
+
+    repo = Path.join(test_root, "repo")
+    remote = Path.join(test_root, "remote.git")
+    bin_dir = Path.join(test_root, "bin")
+    gh_trace = Path.join(test_root, "gh.trace")
+    previous_path = System.get_env("PATH")
+
+    on_exit(fn ->
+      restore_env("PATH", previous_path)
+    end)
+
+    try do
+      write_workflow_file!(Workflow.workflow_file_path(),
+        handoff_check: "printf '%s\\n' 'should not run post-merge' >&2; exit 1",
+        handoff_review_states: ["In Review"]
+      )
+
+      File.mkdir_p!(bin_dir)
+
+      File.write!(Path.join(bin_dir, "gh"), """
+      #!/bin/sh
+      printf '%s\\n' "$*" >> "#{gh_trace}"
+      if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
+        printf '%s\\n' 'MERGED'
+        exit 0
+      fi
+      exit 1
+      """)
+
+      File.chmod!(Path.join(bin_dir, "gh"), 0o755)
+      System.put_env("PATH", "#{bin_dir}:#{previous_path}")
+
+      File.mkdir_p!(test_root)
+      System.cmd("git", ["init", "--bare", remote])
+      System.cmd("git", ["init", "-b", "main", repo])
+      System.cmd("git", ["-C", repo, "config", "user.name", "Test User"])
+      System.cmd("git", ["-C", repo, "config", "user.email", "test@example.com"])
+      File.write!(Path.join(repo, "README.md"), "# clean\n")
+      System.cmd("git", ["-C", repo, "add", "README.md"])
+      System.cmd("git", ["-C", repo, "commit", "-m", "initial"])
+      System.cmd("git", ["-C", repo, "remote", "add", "origin", remote])
+      System.cmd("git", ["-C", repo, "push", "-u", "origin", "main"])
+      System.cmd("git", ["-C", repo, "checkout", "-b", "feature/merged-pr"])
+      System.cmd("git", ["-C", repo, "push", "-u", "origin", "feature/merged-pr"])
+      System.cmd("git", ["-C", repo, "push", "origin", "--delete", "feature/merged-pr"])
+      System.cmd("git", ["-C", repo, "fetch", "--prune", "origin"])
+
+      issue = %Issue{
+        id: "issue-merged-pr",
+        identifier: "MT-779",
+        state: "In Review",
+        description: "Linked PR: https://github.com/airfive-leadquest/leadquest-v3/pull/307"
+      }
+
+      running_entry = %{workspace_path: repo, worker_host: nil}
+
+      assert :ok = SymphonyElixir.HandoffGate.validate(issue, running_entry)
+      assert File.read!(gh_trace) =~ "pr view https://github.com/airfive-leadquest/leadquest-v3/pull/307"
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
   test "terminal issue state stops running agent and cleans workspace" do
     test_root =
       Path.join(

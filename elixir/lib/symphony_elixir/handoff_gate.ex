@@ -24,13 +24,23 @@ defmodule SymphonyElixir.HandoffGate do
   def validate(%Issue{} = issue, running_entry) when is_map(running_entry) do
     workspace_path = Map.get(running_entry, :workspace_path)
     worker_host = Map.get(running_entry, :worker_host)
+    git_pushed_result = validate_git_pushed(workspace_path, worker_host)
+    post_merge_missing_upstream? = post_merge_missing_upstream?(issue, git_pushed_result, workspace_path, worker_host)
+    git_pushed_gate_result = if post_merge_missing_upstream?, do: :ok, else: git_pushed_result
+
+    custom_check_result =
+      if post_merge_missing_upstream? do
+        :ok
+      else
+        validate_custom_check(issue, workspace_path, worker_host)
+      end
 
     results =
       []
       |> maybe_add_result(validate_workspace(workspace_path, worker_host))
       |> maybe_add_result(validate_git_clean(workspace_path, worker_host))
-      |> maybe_add_result(validate_git_pushed(workspace_path, worker_host))
-      |> maybe_add_result(validate_custom_check(issue, workspace_path, worker_host))
+      |> maybe_add_result(git_pushed_gate_result)
+      |> maybe_add_result(custom_check_result)
 
     case Enum.reject(results, &is_nil/1) do
       [] ->
@@ -90,6 +100,18 @@ defmodule SymphonyElixir.HandoffGate do
 
   defp validate_git_clean(_workspace_path, _worker_host), do: :ok
 
+  defp post_merge_missing_upstream?(issue, git_pushed_result, workspace_path, worker_host) do
+    missing_upstream?(git_pushed_result) and linked_pr_merged?(issue, workspace_path, worker_host)
+  end
+
+  defp missing_upstream?({:error, reason}) do
+    reason
+    |> to_string()
+    |> String.contains?("branch has no readable upstream")
+  end
+
+  defp missing_upstream?(_result), do: false
+
   defp validate_git_pushed(workspace_path, nil) when is_binary(workspace_path) do
     validate_git_pushed_for_worker(workspace_path, nil, "")
   end
@@ -116,6 +138,84 @@ defmodule SymphonyElixir.HandoffGate do
       {:error, reason} ->
         {:error, "#{prefix}upstream check failed: #{inspect(reason)}"}
     end
+  end
+
+  defp linked_pr_merged?(%Issue{} = issue, workspace_path, worker_host) when is_binary(workspace_path) do
+    issue
+    |> linked_pr_refs(workspace_path, worker_host)
+    |> Enum.any?(fn pr_ref ->
+      case run_gh_pr_state(workspace_path, pr_ref, worker_host) do
+        {:ok, state} -> String.trim(state) == "MERGED"
+        {:error, _reason} -> false
+      end
+    end)
+  end
+
+  defp linked_pr_merged?(_issue, _workspace_path, _worker_host), do: false
+
+  defp linked_pr_refs(%Issue{} = issue, workspace_path, worker_host) do
+    issue_refs =
+      [issue.description, issue.title, issue.branch_name, issue.url]
+      |> Enum.flat_map(&extract_pr_refs/1)
+      |> Enum.uniq()
+
+    case issue_refs do
+      [] -> current_branch_refs(workspace_path, worker_host)
+      refs -> refs
+    end
+  end
+
+  defp extract_pr_refs(text) when is_binary(text) do
+    github_pr_urls =
+      ~r{https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+}
+      |> Regex.scan(text)
+      |> List.flatten()
+
+    pr_numbers =
+      ~r/\bPR\s*#(\d+)\b/i
+      |> Regex.scan(text, capture: :all_but_first)
+      |> List.flatten()
+
+    github_pr_urls ++ pr_numbers
+  end
+
+  defp extract_pr_refs(_text), do: []
+
+  defp current_branch_refs(workspace_path, worker_host) do
+    case run_git(workspace_path, ["branch", "--show-current"], worker_host) do
+      {:ok, branch} ->
+        branch
+        |> String.trim()
+        |> case do
+          "" -> []
+          branch_name -> [branch_name]
+        end
+
+      {:error, _reason} ->
+        []
+    end
+  end
+
+  defp run_gh_pr_state(workspace_path, pr_ref, nil) do
+    case System.cmd("gh", ["pr", "view", pr_ref, "--json", "state", "--jq", ".state"], cd: workspace_path, stderr_to_stdout: true) do
+      {output, 0} -> {:ok, output}
+      result -> {:error, result}
+    end
+  rescue
+    error -> {:error, error}
+  end
+
+  defp run_gh_pr_state(workspace_path, pr_ref, worker_host) when is_binary(worker_host) do
+    command =
+      "cd #{shell_escape(workspace_path)} && gh pr view #{shell_escape(pr_ref)} --json state --jq .state"
+
+    case SSH.run(worker_host, command, stderr_to_stdout: true) do
+      {:ok, {output, 0}} -> {:ok, output}
+      {:ok, result} -> {:error, result}
+      {:error, reason} -> {:error, reason}
+    end
+  rescue
+    error -> {:error, error}
   end
 
   defp validate_custom_check(issue, workspace_path, worker_host) when is_binary(workspace_path) do

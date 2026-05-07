@@ -45,6 +45,8 @@ defmodule SymphonyElixir.TestSupport do
           Application.delete_env(:symphony_elixir, :memory_tracker_recipient)
           Application.delete_env(:symphony_elixir, :memory_tracker_comment_result)
           Application.delete_env(:symphony_elixir, :memory_tracker_state_update_result)
+          Application.delete_env(:symphony_elixir, :memory_tracker_description_update_result)
+          Application.delete_env(:symphony_elixir, :github_pr_viewer)
           File.rm_rf(workflow_root)
         end)
 

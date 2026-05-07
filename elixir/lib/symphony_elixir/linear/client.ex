@@ -10,14 +10,19 @@ defmodule SymphonyElixir.Linear.Client do
   @max_error_body_log_bytes 1_000
 
   @query """
-  query SymphonyLinearPoll($projectSlug: String!, $stateNames: [String!]!, $first: Int!, $relationFirst: Int!, $after: String) {
-    issues(filter: {project: {slugId: {eq: $projectSlug}}, state: {name: {in: $stateNames}}}, first: $first, after: $after) {
+  query SymphonyLinearPoll($stateNames: [String!]!, $first: Int!, $relationFirst: Int!, $after: String) {
+    issues(filter: {state: {name: {in: $stateNames}}}, first: $first, after: $after) {
       nodes {
         id
         identifier
         title
         description
         priority
+        project {
+          id
+          slugId
+          url
+        }
         state {
           name
         }
@@ -243,13 +248,13 @@ defmodule SymphonyElixir.Linear.Client do
   defp do_fetch_by_states_page(project_slug, state_names, assignee_filter, after_cursor, acc_issues) do
     with {:ok, body} <-
            graphql(@query, %{
-             projectSlug: project_slug,
              stateNames: state_names,
              first: @issue_page_size,
              relationFirst: @issue_page_size,
              after: after_cursor
            }),
-         {:ok, issues, page_info} <- decode_linear_page_response(body, assignee_filter) do
+         filtered_body = filter_linear_page_response_project(body, project_slug),
+         {:ok, issues, page_info} <- decode_linear_page_response(filtered_body, assignee_filter) do
       updated_acc = prepend_page_issues(issues, acc_issues)
 
       case next_page_cursor(page_info) do
@@ -436,6 +441,49 @@ defmodule SymphonyElixir.Linear.Client do
   end
 
   defp decode_linear_page_response(response, assignee_filter), do: decode_linear_response(response, assignee_filter)
+
+  defp filter_linear_page_response_project(
+         %{"data" => %{"issues" => %{"nodes" => nodes}}} = body,
+         project_slug
+       )
+       when is_list(nodes) and is_binary(project_slug) do
+    filtered_nodes = Enum.filter(nodes, &issue_project_matches?(&1, project_slug))
+    put_in(body, ["data", "issues", "nodes"], filtered_nodes)
+  end
+
+  defp filter_linear_page_response_project(body, _project_slug), do: body
+
+  defp issue_project_matches?(%{"project" => %{} = project}, configured_project) do
+    configured_project = normalize_project_ref(configured_project)
+
+    project
+    |> project_refs()
+    |> Enum.any?(&(&1 == configured_project))
+  end
+
+  defp issue_project_matches?(_issue, _configured_project), do: false
+
+  defp project_refs(project) when is_map(project) do
+    slug_id = project["slugId"]
+
+    [project["id"], slug_id, project["url"], prefixed_project_slug(slug_id)]
+    |> Enum.map(&normalize_project_ref/1)
+    |> Enum.reject(&is_nil/1)
+  end
+
+  defp prefixed_project_slug(slug_id) when is_binary(slug_id) and slug_id != "" do
+    "leadquest-codex-pilot-" <> slug_id
+  end
+
+  defp prefixed_project_slug(_slug_id), do: nil
+
+  defp normalize_project_ref(value) when is_binary(value) do
+    value
+    |> String.trim()
+    |> String.trim_trailing("/")
+  end
+
+  defp normalize_project_ref(_value), do: nil
 
   defp next_page_cursor(%{has_next_page: true, end_cursor: end_cursor})
        when is_binary(end_cursor) and byte_size(end_cursor) > 0 do

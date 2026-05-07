@@ -48,16 +48,14 @@ defmodule SymphonyElixir.HandoffGate do
   defp maybe_add_result(results, {:error, reason}), do: [to_string(reason) | results]
 
   defp validate_workspace(workspace_path, nil) when is_binary(workspace_path) do
-    cond do
-      !File.dir?(workspace_path) ->
-        {:error, "workspace does not exist: #{workspace_path}"}
-
-      true ->
-        case run_git(workspace_path, ["rev-parse", "--is-inside-work-tree"], nil) do
-          {:ok, "true\n"} -> :ok
-          {:ok, output} -> {:error, "workspace is not a git checkout: #{workspace_path} (#{String.trim(output)})"}
-          {:error, reason} -> {:error, "workspace is not a git checkout: #{workspace_path} (#{inspect(reason)})"}
-        end
+    if File.dir?(workspace_path) do
+      case run_git(workspace_path, ["rev-parse", "--is-inside-work-tree"], nil) do
+        {:ok, "true\n"} -> :ok
+        {:ok, output} -> {:error, "workspace is not a git checkout: #{workspace_path} (#{String.trim(output)})"}
+        {:error, reason} -> {:error, "workspace is not a git checkout: #{workspace_path} (#{inspect(reason)})"}
+      end
+    else
+      {:error, "workspace does not exist: #{workspace_path}"}
     end
   end
 
@@ -195,16 +193,7 @@ defmodule SymphonyElixir.HandoffGate do
         command =
           "mkdir -p #{shell_escape(checkpoint_dir)} && printf %s #{shell_escape(encoded)} | base64 --decode > #{shell_escape(path)}"
 
-        case SSH.run(worker_host, command, stderr_to_stdout: true) do
-          {:ok, {_output, 0}} ->
-            Logger.info("Wrote remote handoff checkpoint patch worker_host=#{worker_host} path=#{path}")
-
-          {:ok, {output, status}} ->
-            Logger.warning("Failed to write remote handoff checkpoint status=#{status}: #{String.trim_trailing(output)}")
-
-          {:error, reason} ->
-            Logger.warning("Failed to write remote handoff checkpoint: #{inspect(reason)}")
-        end
+        write_remote_checkpoint(worker_host, command, path)
       end
     else
       _ -> :ok
@@ -215,6 +204,19 @@ defmodule SymphonyElixir.HandoffGate do
   end
 
   defp write_checkpoint(_workspace_path, _worker_host, _errors), do: :ok
+
+  defp write_remote_checkpoint(worker_host, command, path) do
+    case SSH.run(worker_host, command, stderr_to_stdout: true) do
+      {:ok, {_output, 0}} ->
+        Logger.info("Wrote remote handoff checkpoint patch worker_host=#{worker_host} path=#{path}")
+
+      {:ok, {output, status}} ->
+        Logger.warning("Failed to write remote handoff checkpoint status=#{status}: #{String.trim_trailing(output)}")
+
+      {:error, reason} ->
+        Logger.warning("Failed to write remote handoff checkpoint: #{inspect(reason)}")
+    end
+  end
 
   defp checkpoint_body(errors, diff, staged_diff) do
     [

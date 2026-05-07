@@ -1135,6 +1135,115 @@ defmodule SymphonyElixir.CoreTest do
     end
   end
 
+  test "active issue with ready workspace completes handoff before duplicate dispatch" do
+    issue_id = "issue-ready-before-dispatch"
+
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-ready-before-dispatch-#{System.unique_integer([:positive])}"
+      )
+
+    try do
+      workspace_root = Path.join(test_root, "workspaces")
+      remote = Path.join(test_root, "remote.git")
+      handoff_check = Path.join(test_root, "handoff-check.sh")
+
+      File.mkdir_p!(workspace_root)
+      System.cmd("git", ["init", "--bare", remote])
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        tracker_kind: "memory",
+        workspace_root: workspace_root,
+        handoff_check: handoff_check,
+        handoff_review_states: ["In Review"]
+      )
+
+      issue = %Issue{
+        id: issue_id,
+        identifier: "MT-561",
+        title: "Ready before dispatch",
+        description: "Latest commit: `old`",
+        state: "In Progress",
+        assigned_to_worker: true
+      }
+
+      assert {:ok, workspace} = Workspace.create_for_issue(issue)
+      System.cmd("git", ["-C", workspace, "init", "-b", "main"])
+      System.cmd("git", ["-C", workspace, "config", "user.name", "Test User"])
+      System.cmd("git", ["-C", workspace, "config", "user.email", "test@example.com"])
+      File.write!(Path.join(workspace, "README.md"), "# test")
+      System.cmd("git", ["-C", workspace, "add", "README.md"])
+      System.cmd("git", ["-C", workspace, "commit", "-m", "initial"])
+      System.cmd("git", ["-C", workspace, "remote", "add", "origin", remote])
+      System.cmd("git", ["-C", workspace, "push", "-u", "origin", "HEAD"])
+
+      File.write!(handoff_check, "#!/bin/sh\nexit 0\n")
+      File.chmod!(handoff_check, 0o755)
+
+      parent = self()
+      Application.put_env(:symphony_elixir, :memory_tracker_recipient, parent)
+
+      state = %Orchestrator.State{claimed: MapSet.new()}
+
+      updated_state = Orchestrator.complete_ready_issue_before_dispatch_for_test(issue, state)
+
+      refute MapSet.member?(updated_state.claimed, issue_id)
+      assert_receive {:memory_tracker_comment, ^issue_id, body}
+      assert body =~ "Symphony complete"
+      assert body =~ "Ready to merge"
+      assert_receive {:memory_tracker_state_update, ^issue_id, "In Review"}
+      assert_receive {:memory_tracker_description_update, ^issue_id, description}
+      assert description =~ "Latest commit:"
+      refute description =~ "`old`"
+    after
+      Application.delete_env(:symphony_elixir, :memory_tracker_recipient)
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "merged review issues close to Done with merge proof" do
+    issue_id = "issue-merged-review"
+
+    issue = %Issue{
+      id: issue_id,
+      identifier: "MT-562",
+      title: "Merged review",
+      description: "Review https://github.com/acme/repo/pull/42",
+      state: "In Review",
+      assigned_to_worker: true
+    }
+
+    write_workflow_file!(Workflow.workflow_file_path(),
+      tracker_kind: "memory",
+      handoff_review_states: ["In Review"]
+    )
+
+    parent = self()
+    Application.put_env(:symphony_elixir, :memory_tracker_recipient, parent)
+
+    Application.put_env(:symphony_elixir, :github_pr_viewer, fn "acme/repo", "42" ->
+      {:ok,
+       %{
+         state: "MERGED",
+         url: "https://github.com/acme/repo/pull/42",
+         merged_at: "2026-05-07T15:43:08Z",
+         merge_commit: "abc123"
+       }}
+    end)
+
+    updated_state = Orchestrator.close_merged_review_issues_for_test([issue], %Orchestrator.State{})
+
+    assert updated_state == %Orchestrator.State{}
+    assert_receive {:memory_tracker_comment, ^issue_id, body}
+    assert body =~ "Merged to main"
+    assert body =~ "abc123"
+    assert_receive {:memory_tracker_state_update, ^issue_id, "Done"}
+
+    Application.delete_env(:symphony_elixir, :github_pr_viewer)
+    Application.delete_env(:symphony_elixir, :memory_tracker_recipient)
+  end
+
   test "abnormal worker exit increments retry attempt progressively" do
     issue_id = "issue-crash"
     ref = make_ref()
@@ -1741,6 +1850,79 @@ defmodule SymphonyElixir.CoreTest do
                      500
 
       assert session_id == "thread-live-turn-live"
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
+  test "agent runner writes a default current task before codex starts" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-agent-runner-current-task-#{System.unique_integer([:positive])}"
+      )
+
+    try do
+      template_repo = Path.join(test_root, "source")
+      workspace_root = Path.join(test_root, "workspaces")
+      codex_binary = Path.join(test_root, "fake-codex")
+
+      File.mkdir_p!(template_repo)
+      File.write!(Path.join(template_repo, "README.md"), "# test")
+
+      File.write!(codex_binary, """
+      #!/bin/sh
+      count=0
+      while IFS= read -r line; do
+        count=$((count + 1))
+        case "$count" in
+          1)
+            printf '%s\\n' '{\"id\":1,\"result\":{}}'
+            ;;
+          2)
+            printf '%s\\n' '{\"id\":2,\"result\":{\"thread\":{\"id\":\"thread-current\"}}}'
+            ;;
+          3)
+            ;;
+          4)
+            printf '%s\\n' '{\"id\":3,\"result\":{\"turn\":{\"id\":\"turn-current\"}}}'
+            printf '%s\\n' '{\"method\":\"turn/completed\"}'
+            exit 0
+            ;;
+        esac
+      done
+      """)
+
+      File.chmod!(codex_binary, 0o755)
+
+      write_workflow_file!(Workflow.workflow_file_path(),
+        workspace_root: workspace_root,
+        hook_after_create: "cp #{Path.join(template_repo, "README.md")} README.md",
+        codex_command: "#{codex_binary} app-server"
+      )
+
+      issue = %Issue{
+        id: "issue-current-task",
+        identifier: "MT-100",
+        title: "Expose active task",
+        description: "Make dashboard useful",
+        state: "In Progress"
+      }
+
+      assert :ok =
+               AgentRunner.run(
+                 issue,
+                 nil,
+                 issue_state_fetcher: fn [_issue_id] -> {:ok, [%{issue | state: "Done"}]} end
+               )
+
+      task_path = Path.join([workspace_root, "MT-100", ".symphony", "current-task.json"])
+
+      assert {:ok, task} = task_path |> File.read!() |> Jason.decode()
+      assert task["target_type"] == "linear_task"
+      assert task["target_title"] == "MT-100: Expose active task"
+      assert task["phase"] == "investigating"
+      assert task["summary"] =~ "Starting Symphony work"
     after
       File.rm_rf(test_root)
     end

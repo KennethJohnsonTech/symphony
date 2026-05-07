@@ -23,6 +23,14 @@ defmodule SymphonyElixir.Linear.Adapter do
   }
   """
 
+  @update_description_mutation """
+  mutation SymphonyUpdateIssueDescription($issueId: String!, $description: String!) {
+    issueUpdate(id: $issueId, input: {description: $description}) {
+      success
+    }
+  }
+  """
+
   @state_lookup_query """
   query SymphonyResolveStateId($issueId: String!, $stateName: String!) {
     issue(id: $issueId) {
@@ -64,6 +72,20 @@ defmodule SymphonyElixir.Linear.Adapter do
     with {:ok, state_id} <- resolve_state_id(issue_id, state_name),
          {:ok, response} <-
            client_module().graphql(@update_state_mutation, %{issueId: issue_id, stateId: state_id}),
+         true <- get_in(response, ["data", "issueUpdate", "success"]) == true do
+      :ok
+    else
+      false -> {:error, :issue_update_failed}
+      {:error, reason} -> {:error, reason}
+      _ -> {:error, :issue_update_failed}
+    end
+  end
+
+  @spec update_issue_description(String.t(), String.t()) :: :ok | {:error, term()}
+  def update_issue_description(issue_id, description)
+      when is_binary(issue_id) and is_binary(description) do
+    with {:ok, response} <-
+           client_module().graphql(@update_description_mutation, %{issueId: issue_id, description: description}),
          true <- get_in(response, ["data", "issueUpdate", "success"]) == true do
       :ok
     else

@@ -632,9 +632,14 @@ Important nuance:
 - The first turn SHOULD use the full rendered task prompt.
 - Continuation turns SHOULD send only continuation guidance to the existing thread, not resend the
   original task prompt that is already present in thread history.
-- Once the worker exits normally, the orchestrator still schedules a short continuation retry
-  (about 1 second) so it can re-check whether the issue remains active and needs another worker
-  session.
+- Once the worker exits normally, the orchestrator first evaluates the configured handoff gate when
+  a review-state handoff is configured. If the existing workspace already passes, the orchestrator
+  posts completion evidence, refreshes the issue's current reviewed commit metadata when possible,
+  moves the issue to the configured review state, and releases the claim without launching another
+  worker. If the gate is only waiting on hosted checks or review stabilization, the orchestrator
+  schedules a passive retry instead of spending another coding-agent turn. Otherwise it schedules a
+  short continuation retry (about 1 second) so it can re-check whether the issue remains active and
+  needs another worker session.
 
 ### 7.2 Run Attempt Lifecycle
 
@@ -658,8 +663,12 @@ Distinct terminal reasons are important because retry logic and logs differ.
 
 - `Poll Tick`
   - Reconcile active runs.
+  - Close merged review-state issues to the terminal `Done` state when a linked GitHub PR is merged
+    and merge proof can be posted.
   - Validate config.
   - Fetch candidate issues.
+  - Before dispatching an active issue, check whether an existing workspace already passes or is
+    passively waiting on the handoff gate.
   - Dispatch until slots are exhausted.
 
 - `Worker Exit (normal)`
@@ -1199,15 +1208,19 @@ Orchestrator behavior on tracker errors:
 
 ### 11.5 Tracker Writes (Important Boundary)
 
-Symphony does not require first-class tracker write APIs in the orchestrator.
+Symphony keeps most ticket mutations inside the coding-agent workflow, but the orchestrator owns the
+small set of state transitions needed to keep runner state idempotent and observable.
 
-- Ticket mutations (state transitions, comments, PR metadata) are typically handled by the coding
-  agent using tools defined by the workflow prompt.
-- The service remains a scheduler/runner and tracker reader.
+- Coding agents typically create detailed lifecycle comments and PR metadata using workflow tools.
+- The orchestrator MAY create concise lifecycle comments, update issue state, and refresh structured
+  issue description metadata when a configured handoff gate proves the current workspace is ready.
+- The orchestrator MAY close review-state issues to terminal `Done` after a linked GitHub PR is
+  confirmed merged and a merge-proof comment is posted.
 - Workflow-specific success often means "reached the next handoff state" (for example
-  `Human Review`) rather than tracker terminal state `Done`.
-- If the `linear_graphql` client-side tool extension is implemented, it is still part of the agent
-  toolchain rather than orchestrator business logic.
+  `Human Review`) rather than tracker terminal state `Done`; post-merge closeout is a separate
+  terminal transition.
+- If the `linear_graphql` client-side tool extension is implemented, it remains available to agents,
+  but orchestrator-owned handoff and merge-closeout writes do not require another agent turn.
 
 ## 12. Prompt Construction and Context Assembly
 
@@ -2022,7 +2035,12 @@ Unless otherwise noted, Sections 17.1 through 17.7 are `Core Conformance`. Bulle
 - Non-active state stops running agent without workspace cleanup
 - Terminal state stops running agent and cleans workspace
 - Reconciliation with no running issues is a no-op
-- Normal worker exit schedules a short continuation retry (attempt 1)
+- Normal worker exit completes a passing handoff without another worker, passively waits on pending
+  handoff checks, or schedules a short continuation retry (attempt 1)
+- Active issues with an existing workspace that already passes the handoff gate are completed before
+  duplicate dispatch
+- Review-state issues with a merged linked GitHub PR are commented with merge proof and moved to
+  `Done`
 - Abnormal worker exit increments retries with 10s-based exponential backoff
 - Retry backoff cap uses configured `agent.max_retry_backoff_ms`
 - Retry queue entries include attempt, due time, identifier, and error

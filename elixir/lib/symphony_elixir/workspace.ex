@@ -31,6 +31,32 @@ defmodule SymphonyElixir.Workspace do
     end
   end
 
+  @spec path_for_issue(map() | String.t() | nil, worker_host()) :: {:ok, Path.t()} | {:error, term()}
+  def path_for_issue(issue_or_identifier, worker_host \\ nil) do
+    issue_context = issue_context(issue_or_identifier)
+    safe_id = safe_identifier(issue_context.issue_identifier)
+    workspace_path_for_issue(safe_id, worker_host)
+  end
+
+  @spec write_current_task(Path.t(), map()) :: :ok | {:error, term()}
+  def write_current_task(workspace, task), do: write_current_task(workspace, task, nil)
+
+  @spec write_current_task(Path.t(), map(), worker_host()) :: :ok | {:error, term()}
+  def write_current_task(workspace, task, nil) when is_binary(workspace) and is_map(task) do
+    task_path = Path.join([workspace, ".symphony", "current-task.json"])
+
+    with :ok <- File.mkdir_p(Path.dirname(task_path)),
+         {:ok, encoded} <- Jason.encode(current_task_payload(task)) do
+      File.write(task_path, encoded <> "\n")
+    end
+  rescue
+    error -> {:error, error}
+  end
+
+  def write_current_task(_workspace, _task, worker_host) when is_binary(worker_host), do: :ok
+
+  def write_current_task(_workspace, _task, _worker_host), do: :ok
+
   defp ensure_workspace(workspace, nil) do
     cond do
       File.dir?(workspace) ->
@@ -470,6 +496,28 @@ defmodule SymphonyElixir.Workspace do
 
   defp worker_host_for_log(nil), do: "local"
   defp worker_host_for_log(worker_host), do: worker_host
+
+  defp current_task_payload(task) when is_map(task) do
+    %{
+      target_type: current_task_value(task, :target_type),
+      target_title: current_task_value(task, :target_title),
+      target_url: current_task_value(task, :target_url),
+      phase: current_task_value(task, :phase),
+      summary: current_task_value(task, :summary),
+      files: current_task_value(task, :files) || [],
+      updated_at: current_task_value(task, :updated_at) || current_task_timestamp()
+    }
+  end
+
+  defp current_task_value(task, key) when is_map(task) and is_atom(key) do
+    Map.get(task, key) || Map.get(task, Atom.to_string(key))
+  end
+
+  defp current_task_timestamp do
+    DateTime.utc_now()
+    |> DateTime.truncate(:second)
+    |> DateTime.to_iso8601()
+  end
 
   defp issue_context(%{id: issue_id, identifier: identifier}) do
     %{

@@ -32,6 +32,7 @@ defmodule SymphonyElixir.AgentRunner do
     case Workspace.create_for_issue(issue, worker_host) do
       {:ok, workspace} ->
         send_worker_runtime_info(codex_update_recipient, issue, worker_host, workspace)
+        write_current_task(workspace, issue, worker_host, :investigating, "Starting Symphony work for this Linear issue.")
 
         try do
           with :ok <- Workspace.run_before_run_hook(workspace, issue, worker_host) do
@@ -75,6 +76,28 @@ defmodule SymphonyElixir.AgentRunner do
   end
 
   defp send_worker_runtime_info(_recipient, _issue, _worker_host, _workspace), do: :ok
+
+  defp write_current_task(workspace, %Issue{} = issue, worker_host, phase, summary) do
+    Workspace.write_current_task(
+      workspace,
+      %{
+        target_type: "linear_task",
+        target_title: "#{issue.identifier || issue.id}: #{issue.title || "Untitled issue"}",
+        target_url: issue.url,
+        phase: Atom.to_string(phase),
+        summary: summary,
+        files: []
+      },
+      worker_host
+    )
+    |> case do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("Failed to write current task for #{issue_context(issue)}: #{inspect(reason)}")
+    end
+  end
 
   defp run_codex_turns(workspace, issue, codex_update_recipient, opts, worker_host) do
     max_turns = Keyword.get(opts, :max_turns, Config.settings!().agent.max_turns)

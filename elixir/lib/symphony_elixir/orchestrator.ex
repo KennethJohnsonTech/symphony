@@ -40,6 +40,8 @@ defmodule SymphonyElixir.Orchestrator do
       codex_totals: nil,
       codex_rate_limits: nil
     ]
+
+    @type t :: %__MODULE__{}
   end
 
   @spec start_link(keyword()) :: GenServer.on_start()
@@ -216,6 +218,7 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp maybe_dispatch(%State{} = state) do
     state = reconcile_running_issues(state)
+    state = close_merged_review_issues(state)
 
     with :ok <- Config.validate!(),
          {:ok, issues} <- Tracker.fetch_candidate_issues(),
@@ -326,6 +329,21 @@ defmodule SymphonyElixir.Orchestrator do
     select_worker_host(state, preferred_worker_host)
   end
 
+  @doc false
+  @spec complete_ready_issue_before_dispatch_for_test(Issue.t(), State.t()) :: State.t()
+  def complete_ready_issue_before_dispatch_for_test(%Issue{} = issue, %State{} = state) do
+    case maybe_complete_ready_issue_before_dispatch(state, issue) do
+      {:handled, updated_state} -> updated_state
+      :continue -> state
+    end
+  end
+
+  @doc false
+  @spec close_merged_review_issues_for_test([Issue.t()], State.t()) :: State.t()
+  def close_merged_review_issues_for_test(issues, %State{} = state) when is_list(issues) do
+    do_close_merged_review_issues(issues, state)
+  end
+
   defp reconcile_running_issue_states([], state, _active_states, _terminal_states), do: state
 
   defp reconcile_running_issue_states([issue | rest], state, active_states, terminal_states) do
@@ -367,53 +385,67 @@ defmodule SymphonyElixir.Orchestrator do
   defp handle_review_handoff_state(%Issue{} = issue, %State{} = state) do
     case Map.get(state.running, issue.id) do
       nil ->
-        Logger.info("Issue moved to review state without a running entry: #{issue_context(issue)} state=#{issue.state}; stopping active agent")
-
-        comment_issue_lifecycle(issue, "Symphony blocked: handoff was not validated", [
-          "The issue reached `#{issue.state}` without an active Symphony runner or workspace context.",
-          "The runner could not prove checks, review threads, pushed state, or completion evidence.",
-          "Moving the issue back to `#{Config.settings!().handoff.resume_state}` so Symphony can resume with visible status."
-        ])
-
-        case maybe_resume_handoff_issue(issue) do
-          :ok -> terminate_running_issue(state, issue.id, false)
-          {:error, _reason} -> state
-        end
+        handle_missing_handoff_runner(issue, state)
 
       running_entry ->
-        case HandoffGate.validate(issue, running_entry) do
-          :ok ->
-            Logger.info("Issue passed handoff gate: #{issue_context(issue)} state=#{issue.state}; stopping active agent")
-
-            case comment_issue_lifecycle(issue, "Symphony complete: handoff gate passed", [
-                   "Ready for human review or merge.",
-                   "The configured handoff gate passed for the current workspace.",
-                   "No dirty workspace, unpushed branch, pending/failing checks, unstabilized Codex review, or unresolved actionable review thread was reported."
-                 ]) do
-              :ok ->
-                terminate_running_issue(state, issue.id, false)
-
-              {:error, _reason} ->
-                case maybe_resume_handoff_issue(issue) do
-                  :ok -> refresh_running_issue_state(state, %{issue | state: Config.settings!().handoff.resume_state})
-                  {:error, _resume_reason} -> refresh_running_issue_state(state, issue)
-                end
-            end
-
-          {:error, errors} ->
-            Logger.warning("Issue failed handoff gate: #{issue_context(issue)} state=#{issue.state}; keeping active agent errors=#{inspect(errors)}")
-
-            maybe_comment_handoff_failure(issue, errors)
-
-            case maybe_resume_handoff_issue(issue) do
-              :ok ->
-                refresh_running_issue_state(state, %{issue | state: Config.settings!().handoff.resume_state})
-
-              {:error, _reason} ->
-                refresh_running_issue_state(state, issue)
-            end
-        end
+        handle_validated_handoff_state(issue, state, running_entry)
     end
+  end
+
+  defp handle_missing_handoff_runner(issue, state) do
+    Logger.info("Issue moved to review state without a running entry: #{issue_context(issue)} state=#{issue.state}; stopping active agent")
+
+    comment_issue_lifecycle(issue, "Symphony blocked: handoff was not validated", [
+      "The issue reached `#{issue.state}` without an active Symphony runner or workspace context.",
+      "The runner could not prove checks, review threads, pushed state, or completion evidence.",
+      "Moving the issue back to `#{Config.settings!().handoff.resume_state}` so Symphony can resume with visible status."
+    ])
+
+    case maybe_resume_handoff_issue(issue) do
+      :ok -> terminate_running_issue(state, issue.id, false)
+      {:error, _reason} -> state
+    end
+  end
+
+  defp handle_validated_handoff_state(issue, state, running_entry) do
+    case HandoffGate.validate(issue, running_entry) do
+      :ok -> complete_review_handoff(issue, state, running_entry)
+      {:error, errors} -> resume_failed_review_handoff(issue, state, errors)
+    end
+  end
+
+  defp complete_review_handoff(issue, state, running_entry) do
+    Logger.info("Issue passed handoff gate: #{issue_context(issue)} state=#{issue.state}; stopping active agent")
+
+    case comment_issue_lifecycle(issue, "Symphony complete: handoff gate passed", completion_lines()) do
+      :ok ->
+        maybe_update_issue_current_head(issue, Map.get(running_entry, :workspace_path), Map.get(running_entry, :worker_host))
+        terminate_running_issue(state, issue.id, false)
+
+      {:error, _reason} ->
+        refresh_after_failed_handoff_resume(issue, state)
+    end
+  end
+
+  defp resume_failed_review_handoff(issue, state, errors) do
+    Logger.warning("Issue failed handoff gate: #{issue_context(issue)} state=#{issue.state}; keeping active agent errors=#{inspect(errors)}")
+    maybe_comment_handoff_failure(issue, errors)
+    refresh_after_failed_handoff_resume(issue, state)
+  end
+
+  defp refresh_after_failed_handoff_resume(issue, state) do
+    case maybe_resume_handoff_issue(issue) do
+      :ok -> refresh_running_issue_state(state, %{issue | state: Config.settings!().handoff.resume_state})
+      {:error, _reason} -> refresh_running_issue_state(state, issue)
+    end
+  end
+
+  defp completion_lines do
+    [
+      "Ready for human review or merge. Ready to merge after the remaining human approval decision, if any.",
+      "The configured handoff gate passed for the current workspace.",
+      "No dirty workspace, unpushed branch, pending/failing checks, unstabilized Codex review, or unresolved actionable review thread was reported."
+    ]
   end
 
   defp maybe_comment_handoff_failure(%Issue{id: issue_id}, errors) when is_binary(issue_id) do
@@ -451,6 +483,115 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp maybe_resume_handoff_issue(_issue), do: :ok
 
+  defp close_merged_review_issues(%State{} = state) do
+    review_states = Config.settings!().handoff.review_states
+
+    if review_states == [] do
+      state
+    else
+      case Tracker.fetch_issues_by_states(review_states) do
+        {:ok, issues} ->
+          do_close_merged_review_issues(issues, state)
+
+        {:error, reason} ->
+          Logger.debug("Failed to fetch review-state issues for merge closeout: #{inspect(reason)}")
+          state
+      end
+    end
+  end
+
+  defp do_close_merged_review_issues(issues, %State{} = state) when is_list(issues) do
+    Enum.reduce(issues, state, fn
+      %Issue{} = issue, state_acc -> maybe_close_merged_review_issue(issue, state_acc)
+      _other, state_acc -> state_acc
+    end)
+  end
+
+  defp maybe_close_merged_review_issue(%Issue{id: issue_id} = issue, %State{} = state) when is_binary(issue_id) do
+    with {repo, number} <- github_pr_from_issue(issue),
+         {:ok, %{state: "MERGED"} = pr} <- view_github_pr(repo, number),
+         :ok <- comment_merged_issue(issue, pr),
+         :ok <- Tracker.update_issue_state(issue_id, done_state_name()) do
+      Logger.info("Closed merged review issue #{issue_context(issue)} pr=#{repo}##{number}")
+      cleanup_issue_workspace(issue.identifier)
+      release_issue_claim(state, issue_id)
+    else
+      nil ->
+        state
+
+      {:ok, _pr} ->
+        state
+
+      {:error, reason} ->
+        Logger.warning("Failed merged-review closeout for #{issue_context(issue)}: #{inspect(reason)}")
+        state
+
+      other ->
+        Logger.debug("Skipping merged-review closeout for #{issue_context(issue)} result=#{inspect(other)}")
+        state
+    end
+  end
+
+  defp maybe_close_merged_review_issue(_issue, state), do: state
+
+  defp comment_merged_issue(%Issue{id: issue_id}, pr) when is_binary(issue_id) and is_map(pr) do
+    body = """
+    Merged to main
+
+    PR: #{pr.url}
+    Merge commit: `#{pr.merge_commit || "unknown"}`
+    Merged at: `#{pr.merged_at || "unknown"}`
+    """
+
+    Tracker.create_comment(issue_id, body)
+  end
+
+  defp done_state_name do
+    Config.settings!().tracker.terminal_states
+    |> Enum.find("Done", &(normalize_issue_state(&1) == "done"))
+  end
+
+  defp view_github_pr(repo, number) when is_binary(repo) and is_binary(number) do
+    viewer = Application.get_env(:symphony_elixir, :github_pr_viewer, &default_github_pr_view/2)
+
+    case viewer.(repo, number) do
+      {:ok, pr} when is_map(pr) -> {:ok, normalize_github_pr_view(pr)}
+      other -> other
+    end
+  end
+
+  defp default_github_pr_view(repo, number) do
+    case System.cmd("gh", ["pr", "view", number, "--repo", repo, "--json", "state,mergedAt,mergeCommit,url"], stderr_to_stdout: true) do
+      {output, 0} ->
+        case Jason.decode(output) do
+          {:ok, decoded} -> {:ok, decoded}
+          {:error, reason} -> {:error, {:github_pr_json_decode_failed, reason}}
+        end
+
+      {output, status} ->
+        {:error, {:github_pr_view_failed, status, String.trim_trailing(output)}}
+    end
+  rescue
+    error -> {:error, {:github_pr_view_failed, Exception.message(error)}}
+  end
+
+  defp normalize_github_pr_view(pr) when is_map(pr) do
+    %{
+      state: map_get(pr, [:state, "state"]),
+      url: map_get(pr, [:url, "url"]),
+      merged_at: map_get(pr, [:merged_at, "mergedAt", "merged_at"]),
+      merge_commit: merge_commit_oid(map_get(pr, [:merge_commit, "mergeCommit", "merge_commit"]))
+    }
+  end
+
+  defp merge_commit_oid(%{} = merge_commit), do: map_get(merge_commit, [:oid, "oid"])
+  defp merge_commit_oid(value) when is_binary(value), do: value
+  defp merge_commit_oid(_value), do: nil
+
+  defp map_get(map, keys) when is_map(map) and is_list(keys) do
+    Enum.find_value(keys, fn key -> Map.get(map, key) end)
+  end
+
   defp comment_issue_lifecycle(%Issue{id: issue_id} = issue, title, lines)
        when is_binary(issue_id) and is_binary(title) and is_list(lines) do
     body =
@@ -458,9 +599,9 @@ defmodule SymphonyElixir.Orchestrator do
       |> Enum.join("\n")
 
     result =
-      with :ok <- Tracker.create_comment(issue_id, body),
-           :ok <- comment_github_pr_lifecycle(issue, body) do
-        :ok
+      case Tracker.create_comment(issue_id, body) do
+        :ok -> comment_github_pr_lifecycle(issue, body)
+        error -> error
       end
 
     case result do
@@ -663,13 +804,22 @@ defmodule SymphonyElixir.Orchestrator do
 
     issues
     |> sort_issues_for_dispatch()
-    |> Enum.reduce(state, fn issue, state_acc ->
-      if should_dispatch_issue?(issue, state_acc, active_states, terminal_states) do
-        dispatch_issue(state_acc, issue)
-      else
-        state_acc
-      end
-    end)
+    |> Enum.reduce(state, &maybe_dispatch_candidate_issue(&1, &2, active_states, terminal_states))
+  end
+
+  defp maybe_dispatch_candidate_issue(issue, state, active_states, terminal_states) do
+    if should_dispatch_issue?(issue, state, active_states, terminal_states) do
+      dispatch_or_complete_ready_issue(state, issue)
+    else
+      state
+    end
+  end
+
+  defp dispatch_or_complete_ready_issue(state, issue) do
+    case maybe_complete_ready_issue_before_dispatch(state, issue) do
+      {:handled, updated_state} -> updated_state
+      :continue -> dispatch_issue(state, issue)
+    end
   end
 
   defp sort_issues_for_dispatch(issues) when is_list(issues) do
@@ -796,6 +946,49 @@ defmodule SymphonyElixir.Orchestrator do
     |> Enum.map(&normalize_issue_state/1)
     |> Enum.filter(&(&1 != ""))
     |> MapSet.new()
+  end
+
+  defp maybe_complete_ready_issue_before_dispatch(%State{} = state, %Issue{} = issue) do
+    with true <- passive_handoff_enabled?(),
+         {:ok, workspace_path} <- Workspace.path_for_issue(issue),
+         true <- File.dir?(workspace_path) do
+      running_entry = %{
+        issue: issue,
+        identifier: issue.identifier,
+        worker_host: nil,
+        workspace_path: workspace_path
+      }
+
+      case passive_handoff_transition(running_entry) do
+        :ready ->
+          Logger.info("Existing workspace already passes handoff gate for #{issue_context(issue)}; completing without launching Codex")
+
+          {:handled,
+           state
+           |> complete_issue(issue.id)
+           |> complete_passive_handoff(issue.id, running_entry)}
+
+        {:wait, errors} ->
+          Logger.info("Existing workspace is passively waiting for #{issue_context(issue)}; keeping Codex idle")
+          write_handoff_current_task(workspace_path, issue, nil, "waiting", "Waiting for handoff gate to pass without launching a duplicate Codex turn.")
+
+          {:handled,
+           state
+           |> complete_issue(issue.id)
+           |> schedule_issue_retry(issue.id, 1, %{
+             identifier: issue.identifier,
+             delay_type: :passive_wait,
+             error: passive_handoff_wait_error(errors),
+             worker_host: nil,
+             workspace_path: workspace_path
+           })}
+
+        :needs_agent ->
+          :continue
+      end
+    else
+      _ -> :continue
+    end
   end
 
   defp dispatch_issue(%State{} = state, issue, attempt \\ nil, preferred_worker_host \\ nil) do
@@ -925,6 +1118,14 @@ defmodule SymphonyElixir.Orchestrator do
         |> complete_passive_handoff(issue_id, running_entry)
 
       {:wait, errors} ->
+        write_handoff_current_task(
+          Map.get(running_entry, :workspace_path),
+          Map.get(running_entry, :issue),
+          Map.get(running_entry, :worker_host),
+          "waiting",
+          "Waiting for hosted checks or review stabilization before handoff."
+        )
+
         state
         |> complete_issue(issue_id)
         |> schedule_issue_retry(issue_id, 1, %{
@@ -1066,6 +1267,7 @@ defmodule SymphonyElixir.Orchestrator do
 
       {:wait, errors} ->
         Logger.info("Passive handoff still waiting for #{issue_context(issue)}; keeping Codex idle")
+        write_handoff_current_task(metadata[:workspace_path], issue, metadata[:worker_host], "waiting", "Waiting for handoff gate to pass without spending Codex tokens.")
 
         {:noreply,
          schedule_issue_retry(
@@ -1142,23 +1344,28 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp passive_handoff_transition(%{issue: %Issue{} = issue} = running_entry) do
     if passive_handoff_enabled?() do
-      case HandoffGate.validate(issue, running_entry) do
-        :ok ->
-          :ready
-
-        {:error, errors} ->
-          if passive_handoff_wait_errors?(errors) do
-            {:wait, errors}
-          else
-            :needs_agent
-          end
-      end
+      validate_passive_handoff_transition(issue, running_entry)
     else
       :needs_agent
     end
   end
 
   defp passive_handoff_transition(_running_entry), do: :needs_agent
+
+  defp validate_passive_handoff_transition(issue, running_entry) do
+    case HandoffGate.validate(issue, running_entry) do
+      :ok -> :ready
+      {:error, errors} -> passive_handoff_error_transition(errors)
+    end
+  end
+
+  defp passive_handoff_error_transition(errors) do
+    if passive_handoff_wait_errors?(errors) do
+      {:wait, errors}
+    else
+      :needs_agent
+    end
+  end
 
   defp passive_handoff_enabled? do
     handoff = Config.settings!().handoff
@@ -1191,14 +1398,15 @@ defmodule SymphonyElixir.Orchestrator do
 
   defp complete_passive_handoff(%State{} = state, issue_id, running_entry) when is_binary(issue_id) do
     issue = Map.get(running_entry, :issue)
+    workspace_path = Map.get(running_entry, :workspace_path)
+    worker_host = Map.get(running_entry, :worker_host)
 
     if match?(%Issue{}, issue) do
-      case comment_issue_lifecycle(issue, "Symphony complete: handoff gate passed", [
-             "The configured handoff gate passed for the current workspace.",
-             "Ready for human review or merge.",
-             "No dirty workspace, unpushed branch, pending/failing checks, unstabilized Codex review, or unresolved actionable review thread was reported."
-           ]) do
+      write_handoff_current_task(workspace_path, issue, worker_host, "validating", "Handoff gate passed; posting Symphony complete.")
+
+      case comment_issue_lifecycle(issue, "Symphony complete: handoff gate passed", completion_lines()) do
         :ok ->
+          maybe_update_issue_current_head(issue, workspace_path, worker_host)
           move_passive_handoff_to_review(issue)
 
         {:error, reason} ->
@@ -1223,6 +1431,69 @@ defmodule SymphonyElixir.Orchestrator do
   end
 
   defp move_passive_handoff_to_review(_issue), do: :ok
+
+  defp maybe_update_issue_current_head(%Issue{id: issue_id, description: description}, workspace_path, nil)
+       when is_binary(issue_id) and is_binary(description) and is_binary(workspace_path) do
+    with {:ok, head} <- git_head(workspace_path),
+         updated_description when updated_description != description <-
+           description_with_current_head(description, head) do
+      case Tracker.update_issue_description(issue_id, updated_description) do
+        :ok -> :ok
+        {:error, reason} -> Logger.warning("Failed to update issue current head for issue_id=#{issue_id}: #{inspect(reason)}")
+      end
+    else
+      _ -> :ok
+    end
+  end
+
+  defp maybe_update_issue_current_head(_issue, _workspace_path, _worker_host), do: :ok
+
+  defp git_head(workspace_path) when is_binary(workspace_path) do
+    case System.cmd("git", ["-C", workspace_path, "rev-parse", "HEAD"], stderr_to_stdout: true) do
+      {output, 0} -> {:ok, String.trim(output)}
+      {output, status} -> {:error, {:git_head_failed, status, String.trim_trailing(output)}}
+    end
+  rescue
+    error -> {:error, error}
+  end
+
+  defp description_with_current_head(description, head) when is_binary(description) and is_binary(head) do
+    cond do
+      Regex.match?(~r/Latest commit:\s*`[^`]+`/, description) ->
+        Regex.replace(~r/Latest commit:\s*`[^`]+`/, description, "Latest commit: `#{head}`", global: false)
+
+      Regex.match?(~r/Current reviewed commit:\s*`[^`]+`/, description) ->
+        Regex.replace(~r/Current reviewed commit:\s*`[^`]+`/, description, "Current reviewed commit: `#{head}`", global: false)
+
+      true ->
+        String.trim_trailing(description) <> "\n\nCurrent reviewed commit: `#{head}`"
+    end
+  end
+
+  defp write_handoff_current_task(workspace_path, %Issue{} = issue, worker_host, phase, summary)
+       when is_binary(workspace_path) do
+    Workspace.write_current_task(
+      workspace_path,
+      %{
+        target_type: "handoff_gate",
+        target_title: "#{issue.identifier || issue.id}: handoff gate",
+        target_url: issue.url,
+        phase: phase,
+        summary: summary,
+        files: []
+      },
+      worker_host
+    )
+    |> case do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("Failed to write handoff current task for #{issue_context(issue)}: #{inspect(reason)}")
+    end
+  end
+
+  defp write_handoff_current_task(_workspace_path, _issue, _worker_host, _phase, _summary), do: :ok
 
   defp release_issue_claim(%State{} = state, issue_id) do
     %{state | claimed: MapSet.delete(state.claimed, issue_id)}

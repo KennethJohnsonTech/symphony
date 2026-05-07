@@ -469,9 +469,10 @@ defmodule SymphonyElixirWeb.Presenter do
   defp pluralize(_count, word), do: word <> "s"
 
   defp unwrap_codex_message_payload(%{} = message) do
-    cond do
-      is_binary(map_value(message, ["method", :method])) -> message
-      true -> map_value(message, ["payload", :payload]) || map_value(message, ["message", :message]) || message
+    if is_binary(map_value(message, ["method", :method])) do
+      message
+    else
+      map_value(message, ["payload", :payload]) || map_value(message, ["message", :message]) || message
     end
   end
 
@@ -480,28 +481,35 @@ defmodule SymphonyElixirWeb.Presenter do
   defp tool_name_from_payload(%{} = payload) do
     method = map_value(payload, ["method", :method])
 
-    cond do
-      method in ["item/tool/call", "tool/call"] ->
-        map_path(payload, ["params", "tool"]) ||
-          map_path(payload, ["params", "name"]) ||
-          map_path(payload, [:params, :tool]) ||
-          map_path(payload, [:params, :name])
-
-      method in ["codex/event/mcp_tool_call_begin", "codex/event/mcp_tool_call_end"] ->
-        map_path(payload, ["params", "msg", "tool"]) ||
-          map_path(payload, ["params", "msg", "name"]) ||
-          map_path(payload, ["params", "msg", "server"]) ||
-          map_path(payload, [:params, :msg, :tool]) ||
-          map_path(payload, [:params, :msg, :name]) ||
-          map_path(payload, [:params, :msg, :server])
-
-      true ->
-        nil
-    end
+    method
+    |> tool_name_paths()
+    |> Enum.find_value(&map_path(payload, &1))
     |> blank_to_nil()
   end
 
   defp tool_name_from_payload(_payload), do: nil
+
+  defp tool_name_paths(method) when method in ["item/tool/call", "tool/call"] do
+    [
+      ["params", "tool"],
+      ["params", "name"],
+      [:params, :tool],
+      [:params, :name]
+    ]
+  end
+
+  defp tool_name_paths(method) when method in ["codex/event/mcp_tool_call_begin", "codex/event/mcp_tool_call_end"] do
+    [
+      ["params", "msg", "tool"],
+      ["params", "msg", "name"],
+      ["params", "msg", "server"],
+      [:params, :msg, :tool],
+      [:params, :msg, :name],
+      [:params, :msg, :server]
+    ]
+  end
+
+  defp tool_name_paths(_method), do: []
 
   defp map_value(%{} = map, keys) when is_list(keys) do
     Enum.find_value(keys, fn key ->

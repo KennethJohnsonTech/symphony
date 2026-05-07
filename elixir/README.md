@@ -159,6 +159,9 @@ The observability UI now runs on a minimal Phoenix stack:
 - JSON API for operational debugging under `/api/v1/*`
 - Bandit as the HTTP server
 - Phoenix dependency static assets for the LiveView client bootstrap
+- A workspace-local `.symphony/current-task.json` file can declare what the agent is currently
+  working on. The dashboard surfaces this in the `Working On` column and the JSON API includes it as
+  `current_task`.
 
 ## Project Layout
 

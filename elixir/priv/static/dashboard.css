@@ -306,7 +306,7 @@ pre,
 
 .data-table-running {
   table-layout: fixed;
-  min-width: 1120px;
+  min-width: 1320px;
 }
 
 .data-table th {
@@ -331,7 +331,8 @@ pre,
 .detail-stack,
 .token-stack,
 .gate-stack,
-.workspace-stack {
+.workspace-stack,
+.task-stack {
   display: grid;
   gap: 0.24rem;
   min-width: 0;
@@ -355,6 +356,70 @@ pre,
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.task-stack {
+  gap: 0.28rem;
+}
+
+.task-heading {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.task-phase,
+.task-stale {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  min-height: 1.55rem;
+  padding: 0.2rem 0.52rem;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--card-muted);
+  color: var(--ink);
+  font-size: 0.74rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.task-phase-warning {
+  background: #fff7e8;
+  border-color: #f1d8a6;
+  color: #8a5a00;
+}
+
+.task-phase-validating {
+  background: var(--accent-soft);
+  border-color: rgba(16, 163, 127, 0.18);
+  color: var(--accent-ink);
+}
+
+.task-phase-danger,
+.task-stale {
+  background: var(--danger-soft);
+  border-color: #f6d3cf;
+  color: var(--danger);
+}
+
+.task-title {
+  font-weight: 600;
+  line-height: 1.35;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-summary,
+.task-files {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.84rem;
 }
 
 .state-badge {

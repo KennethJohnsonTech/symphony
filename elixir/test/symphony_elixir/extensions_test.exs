@@ -356,6 +356,7 @@ defmodule SymphonyElixir.ExtensionsTest do
                    "label" => "No workspace yet",
                    "detail" => "Worker has not reported a workspace path"
                  },
+                 "current_task" => nil,
                  "session_id" => "thread-http",
                  "turn_count" => 7,
                  "last_event" => "notification",
@@ -412,6 +413,7 @@ defmodule SymphonyElixir.ExtensionsTest do
                "label" => "Workspace missing",
                "detail" => Path.join(Config.settings!().workspace.root, "MT-HTTP")
              },
+             "current_task" => nil,
              "attempts" => %{"restart_count" => 0, "current_retry_attempt" => 0},
              "running" => %{
                "worker_host" => nil,
@@ -509,6 +511,61 @@ defmodule SymphonyElixir.ExtensionsTest do
 
     assert issue_payload["completion_gate"]["label"] == "Working changes"
     assert issue_payload["workspace"]["evidence"]["git"]["dirty_count"] == 1
+  end
+
+  test "phoenix observability api exposes current workspace task metadata" do
+    workspace = init_git_workspace!()
+
+    write_current_task!(workspace, %{
+      target_type: "github_review_thread",
+      target_title: "Validate public-report surface before accepting attribution",
+      target_url: "https://github.com/airfive-leadquest/leadquest-v3/pull/311#discussion_r1",
+      phase: "testing",
+      summary: "Added enum validation and regression coverage.",
+      files: [
+        "src/lib/first-customer/public-report-attribution.ts",
+        "tests/unit/lib/public-report-cta-metrics.test.ts"
+      ],
+      updated_at: "2026-05-07T13:32:00Z"
+    })
+
+    snapshot =
+      static_snapshot()
+      |> Map.update!(:running, fn [entry] ->
+        [
+          entry
+          |> Map.put(:workspace_path, workspace)
+          |> Map.put(:last_codex_timestamp, DateTime.utc_now())
+        ]
+      end)
+
+    orchestrator_name = Module.concat(__MODULE__, :CurrentTaskApiOrchestrator)
+    start_supervised!({StaticOrchestrator, name: orchestrator_name, snapshot: snapshot})
+
+    start_test_endpoint(orchestrator: orchestrator_name, snapshot_timeout_ms: 50)
+
+    state_payload = get(build_conn(), "/api/v1/state") |> json_response(200)
+    running_entry = List.first(state_payload["running"])
+
+    assert running_entry["current_task"] == %{
+             "target_type" => "github_review_thread",
+             "target_title" => "Validate public-report surface before accepting attribution",
+             "target_url" => "https://github.com/airfive-leadquest/leadquest-v3/pull/311#discussion_r1",
+             "phase" => "testing",
+             "summary" => "Added enum validation and regression coverage.",
+             "files" => [
+               "src/lib/first-customer/public-report-attribution.ts",
+               "tests/unit/lib/public-report-cta-metrics.test.ts"
+             ],
+             "updated_at" => "2026-05-07T13:32:00Z",
+             "status" => "active",
+             "stale" => false
+           }
+
+    issue_payload = get(build_conn(), "/api/v1/MT-HTTP") |> json_response(200)
+
+    assert issue_payload["current_task"] == running_entry["current_task"]
+    assert issue_payload["tracked"] == %{"current_task" => running_entry["current_task"]}
   end
 
   test "phoenix observability api preserves 405, 404, and unavailable behavior" do
@@ -632,6 +689,7 @@ defmodule SymphonyElixir.ExtensionsTest do
     assert html =~ "Offline"
     assert html =~ "Copy session"
     assert html =~ "Codex update"
+    assert html =~ "Working On"
     assert html =~ "Needs attention"
     assert html =~ "No workspace yet"
     refute html =~ "data-runtime-clock="
@@ -680,6 +738,38 @@ defmodule SymphonyElixir.ExtensionsTest do
     assert_eventually(fn ->
       render(view) =~ "agent message content streaming: structured update"
     end)
+  end
+
+  test "dashboard liveview renders current workspace task summary" do
+    workspace = init_git_workspace!()
+
+    write_current_task!(workspace, %{
+      target_type: "github_check",
+      target_title: "preflight",
+      target_url: "https://github.com/airfive-leadquest/leadquest-v3/actions/runs/1",
+      phase: "waiting",
+      summary: "Waiting for hosted preflight to finish.",
+      files: [],
+      updated_at: "2026-05-07T13:35:00Z"
+    })
+
+    snapshot =
+      static_snapshot()
+      |> Map.update!(:running, fn [entry] ->
+        [Map.put(entry, :workspace_path, workspace)]
+      end)
+
+    orchestrator_name = Module.concat(__MODULE__, :CurrentTaskDashboardOrchestrator)
+    start_supervised!({StaticOrchestrator, name: orchestrator_name, snapshot: snapshot})
+
+    start_test_endpoint(orchestrator: orchestrator_name, snapshot_timeout_ms: 50)
+
+    {:ok, _view, html} = live(build_conn(), "/")
+
+    assert html =~ "Working On"
+    assert html =~ "preflight"
+    assert html =~ "waiting"
+    assert html =~ "Waiting for hosted preflight to finish."
   end
 
   test "dashboard liveview renders an unavailable state without crashing" do
@@ -815,6 +905,12 @@ defmodule SymphonyElixir.ExtensionsTest do
 
     assert {_output, 0} = System.cmd("git", ["init"], cd: workspace, stderr_to_stdout: true)
     workspace
+  end
+
+  defp write_current_task!(workspace, task) do
+    symphony_dir = Path.join(workspace, ".symphony")
+    File.mkdir_p!(symphony_dir)
+    File.write!(Path.join(symphony_dir, "current-task.json"), Jason.encode!(task))
   end
 
   defp wait_for_bound_port do

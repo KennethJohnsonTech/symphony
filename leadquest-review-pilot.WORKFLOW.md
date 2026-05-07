@@ -2,7 +2,7 @@
 tracker:
   kind: linear
   api_key: $LINEAR_API_KEY
-  project_slug: "leadquest-codex-pilot-7ab831189359"
+  project_slug: "leadquest-codex-pilot-d093af1f95e7"
   active_states:
     - Todo
     - In Progress
@@ -18,10 +18,12 @@ hooks:
   timeout_ms: 600000
   after_create: |
     git clone --depth 1 https://github.com/airfive-leadquest/leadquest-v3.git .
+    grep -qxF '.symphony/' .git/info/exclude || printf '\n.symphony/\n' >> .git/info/exclude
     /Users/kennethjohnson/code/symphony/scripts/leadquest-bootstrap-issue-branch.sh "$(basename "$PWD")"
     pnpm install --frozen-lockfile
   before_run: |
     if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      grep -qxF '.symphony/' .git/info/exclude || printf '\n.symphony/\n' >> .git/info/exclude
       if [ -n "$(git status --porcelain)" ]; then
         git_dir="$(git rev-parse --git-dir)"
         case "$git_dir" in
@@ -113,6 +115,9 @@ LeadQuest repo rules:
 - Treat `Done` as the post-merge closure state for PR-backed review tickets. After a linked PR merges, add a Linear comment with the PR URL, merge timestamp, and merge commit, then move the issue from `In Review` to `Done`.
 - Maintain visible lifecycle status. Before review work starts, after pushes, while waiting on checks/reviews, when blocked, and when complete, leave a Linear comment and, when a PR URL is available, a PR comment.
 - Use these exact status prefixes so humans can scan the PR/Linear timeline: `Symphony started review`, `Symphony waiting`, `Symphony pushed`, `Symphony complete`, and `Symphony blocked`.
+- Keep `.symphony/current-task.json` updated in the workspace so the local dashboard shows what you are working on. Create or refresh it before investigation, before edits, before validation, before waiting, and before completion/blocking. Do not commit this file.
+- Use this JSON shape for `.symphony/current-task.json`:
+  `{"target_type":"github_review_thread|github_check|linear_task|handoff_gate|self_review","target_title":"short task/comment/check name","target_url":"https://... or null","phase":"investigating|editing|testing|validating|waiting|blocked","summary":"one sentence describing the current work","files":["relative/path.ts"],"updated_at":"ISO-8601 UTC timestamp"}`.
 - Do not move to `In Review` unless the Linear issue or PR already has a `Symphony complete` or `Symphony blocked` comment for the current latest commit/blocker.
 - Symphony enforces the `handoff.check` gate before allowing `In Review`; if the workspace is dirty, unpushed, has pending/failing checks, or has unresolved actionable review threads, the issue is moved back to `In Progress` and the same agent must continue.
 - Use browser QA only when the issue or PR changes user-facing UI, checkout/auth flows, responsive behavior, screenshots, or other behavior that static tests cannot prove.

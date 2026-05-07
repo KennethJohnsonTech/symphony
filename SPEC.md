@@ -1401,6 +1401,17 @@ Minimum endpoints:
           "issue_id": "abc123",
           "issue_identifier": "MT-649",
           "state": "In Progress",
+          "current_task": {
+            "status": "active",
+            "stale": false,
+            "target_type": "github_review_thread",
+            "target_title": "Validate CTA attribution surface",
+            "target_url": "https://github.com/example/repo/pull/1#discussion_r1",
+            "phase": "testing",
+            "summary": "Added validation and regression coverage.",
+            "files": ["src/example.ts"],
+            "updated_at": "2026-02-24T20:13:00Z"
+          },
           "session_id": "thread-1-turn-1",
           "turn_count": 7,
           "last_event": "turn_completed",
@@ -1446,6 +1457,17 @@ Minimum endpoints:
       "workspace": {
         "path": "/tmp/symphony_workspaces/MT-649"
       },
+      "current_task": {
+        "status": "active",
+        "stale": false,
+        "target_type": "github_review_thread",
+        "target_title": "Validate CTA attribution surface",
+        "target_url": "https://github.com/example/repo/pull/1#discussion_r1",
+        "phase": "testing",
+        "summary": "Added validation and regression coverage.",
+        "files": ["src/example.ts"],
+        "updated_at": "2026-02-24T20:13:00Z"
+      },
       "attempts": {
         "restart_count": 1,
         "current_retry_attempt": 2
@@ -1482,12 +1504,27 @@ Minimum endpoints:
         }
       ],
       "last_error": null,
-      "tracked": {}
+      "tracked": {
+        "current_task": {
+          "status": "active",
+          "stale": false,
+          "target_type": "github_review_thread",
+          "target_title": "Validate CTA attribution surface",
+          "target_url": "https://github.com/example/repo/pull/1#discussion_r1",
+          "phase": "testing",
+          "summary": "Added validation and regression coverage.",
+          "files": ["src/example.ts"],
+          "updated_at": "2026-02-24T20:13:00Z"
+        }
+      }
     }
     ```
 
   - If the issue is unknown to the current in-memory state, return `404` with an error response (for
     example `{\"error\":{\"code\":\"issue_not_found\",\"message\":\"...\"}}`).
+  - Local workspace agents MAY write `.symphony/current-task.json` to declare their current work
+    target. Implementations SHOULD surface this as `current_task` in state and issue payloads, and
+    SHOULD mark it stale when the file has not been refreshed recently.
 
 - `POST /api/v1/refresh`
   - Queues an immediate tracker poll + reconciliation cycle (best-effort trigger; implementations

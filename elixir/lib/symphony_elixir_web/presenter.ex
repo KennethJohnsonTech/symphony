@@ -5,6 +5,10 @@ defmodule SymphonyElixirWeb.Presenter do
 
   alias SymphonyElixir.{Config, Orchestrator, StatusDashboard}
 
+  @current_task_relative_path Path.join([".symphony", "current-task.json"])
+  @current_task_max_bytes 65_536
+  @current_task_stale_after_seconds 10 * 60
+
   @spec state_payload(GenServer.name(), timeout()) :: map()
   def state_payload(orchestrator, snapshot_timeout_ms) do
     generated_at = DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
@@ -64,6 +68,7 @@ defmodule SymphonyElixirWeb.Presenter do
     workspace_path = workspace_path(issue_identifier, running, retry)
     worker_host = workspace_host(running, retry)
     workspace_evidence = workspace_evidence_payload(workspace_path, worker_host)
+    current_task = current_task_payload(workspace_path, worker_host)
 
     %{
       issue_identifier: issue_identifier,
@@ -75,6 +80,7 @@ defmodule SymphonyElixirWeb.Presenter do
         evidence: workspace_evidence
       },
       completion_gate: completion_gate(running, retry, workspace_evidence),
+      current_task: current_task,
       attempts: %{
         restart_count: restart_count(retry),
         current_retry_attempt: retry_attempt(retry)
@@ -87,7 +93,7 @@ defmodule SymphonyElixirWeb.Presenter do
       },
       recent_events: (running && recent_events_payload(running)) || [],
       last_error: retry && retry.error,
-      tracked: %{}
+      tracked: tracked_payload(current_task)
     }
   end
 
@@ -115,6 +121,7 @@ defmodule SymphonyElixirWeb.Presenter do
       workspace_path: workspace_path,
       workspace_evidence: workspace_evidence,
       completion_gate: completion_gate(entry, nil, workspace_evidence),
+      current_task: current_task_payload(workspace_path, worker_host),
       session_id: entry.session_id,
       turn_count: Map.get(entry, :turn_count, 0),
       last_event: entry.last_codex_event,
@@ -258,6 +265,72 @@ defmodule SymphonyElixirWeb.Presenter do
 
   defp summarize_message(nil), do: nil
   defp summarize_message(message), do: StatusDashboard.humanize_codex_message(message)
+
+  defp tracked_payload(nil), do: %{}
+  defp tracked_payload(current_task), do: %{current_task: current_task}
+
+  defp current_task_payload(nil, _worker_host), do: nil
+  defp current_task_payload(_workspace_path, worker_host) when is_binary(worker_host), do: nil
+
+  defp current_task_payload(workspace_path, _worker_host) do
+    task_path = Path.join(workspace_path, @current_task_relative_path)
+
+    with true <- File.regular?(task_path),
+         {:ok, %{size: size, mtime: mtime}} when size <= @current_task_max_bytes <-
+           File.stat(task_path, time: :posix),
+         {:ok, encoded} <- File.read(task_path),
+         {:ok, decoded} <- Jason.decode(encoded),
+         %{} = current_task <- normalize_current_task(decoded, mtime) do
+      current_task
+    else
+      _ -> nil
+    end
+  end
+
+  defp normalize_current_task(decoded, mtime) when is_map(decoded) do
+    %{
+      status: "active",
+      stale: current_task_stale?(mtime),
+      target_type: string_value(decoded, "target_type"),
+      target_title: string_value(decoded, "target_title"),
+      target_url: string_value(decoded, "target_url"),
+      phase: string_value(decoded, "phase"),
+      summary: string_value(decoded, "summary"),
+      files: string_list(decoded, "files"),
+      updated_at: string_value(decoded, "updated_at")
+    }
+  end
+
+  defp normalize_current_task(_decoded, _mtime), do: nil
+
+  defp current_task_stale?(mtime) when is_integer(mtime) do
+    System.system_time(:second) - mtime > @current_task_stale_after_seconds
+  end
+
+  defp current_task_stale?(_mtime), do: false
+
+  defp string_value(map, key) do
+    case Map.get(map, key) do
+      value when is_binary(value) -> String.trim(value)
+      _ -> nil
+    end
+  end
+
+  defp string_list(map, key) do
+    map
+    |> Map.get(key, [])
+    |> case do
+      values when is_list(values) ->
+        values
+        |> Enum.filter(&is_binary/1)
+        |> Enum.map(&String.trim/1)
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.take(12)
+
+      _ ->
+        []
+    end
+  end
 
   defp completion_gate(_running, retry, _workspace_evidence) when not is_nil(retry) do
     %{

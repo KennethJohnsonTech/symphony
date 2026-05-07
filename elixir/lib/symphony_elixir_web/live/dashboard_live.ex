@@ -140,6 +140,7 @@ defmodule SymphonyElixirWeb.DashboardLive do
                   <col style="width: 12rem;" />
                   <col style="width: 13rem;" />
                   <col style="width: 18rem;" />
+                  <col style="width: 18rem;" />
                   <col style="width: 8.5rem;" />
                   <col />
                   <col style="width: 10rem;" />
@@ -149,6 +150,7 @@ defmodule SymphonyElixirWeb.DashboardLive do
                     <th>Issue</th>
                     <th>Gate</th>
                     <th>Workspace</th>
+                    <th>Working On</th>
                     <th>Runtime / turns</th>
                     <th>Codex update</th>
                     <th>Tokens</th>
@@ -204,6 +206,45 @@ defmodule SymphonyElixirWeb.DashboardLive do
                         <span class="muted workspace-path" title={entry.workspace_evidence.path || "n/a"}>
                           <%= entry.workspace_evidence.path || "n/a" %>
                         </span>
+                      </div>
+                    </td>
+                    <td>
+                      <div class="task-stack">
+                        <%= if entry.current_task do %>
+                          <div class="task-heading">
+                            <span class={task_phase_class(entry.current_task.phase)}>
+                              <%= entry.current_task.phase || "active" %>
+                            </span>
+                            <%= if entry.current_task.stale do %>
+                              <span class="task-stale">stale</span>
+                            <% end %>
+                          </div>
+                          <%= if entry.current_task.target_url do %>
+                            <a
+                              class="task-title"
+                              href={entry.current_task.target_url}
+                              title={entry.current_task.target_title || "Current task"}
+                            >
+                              <%= entry.current_task.target_title || "Current task" %>
+                            </a>
+                          <% else %>
+                            <span class="task-title" title={entry.current_task.target_title || "Current task"}>
+                              <%= entry.current_task.target_title || "Current task" %>
+                            </span>
+                          <% end %>
+                          <%= if entry.current_task.summary do %>
+                            <span class="muted task-summary" title={entry.current_task.summary}>
+                              <%= entry.current_task.summary %>
+                            </span>
+                          <% end %>
+                          <%= if entry.current_task.files != [] do %>
+                            <span class="muted task-files">
+                              <%= Enum.join(entry.current_task.files, ", ") %>
+                            </span>
+                          <% end %>
+                        <% else %>
+                          <span class="muted">No current task</span>
+                        <% end %>
                       </div>
                     </td>
                     <td class="numeric"><%= format_runtime_and_turns(entry.started_at, entry.turn_count, @now) %></td>
@@ -356,6 +397,18 @@ defmodule SymphonyElixirWeb.DashboardLive do
       "needs_attention" -> "#{base} gate-badge-danger"
       "working" -> "#{base} gate-badge-working"
       "validating" -> "#{base} gate-badge-validating"
+      _ -> base
+    end
+  end
+
+  defp task_phase_class(phase) do
+    base = "task-phase"
+
+    case to_string(phase) do
+      "blocked" -> "#{base} task-phase-danger"
+      "waiting" -> "#{base} task-phase-warning"
+      "testing" -> "#{base} task-phase-validating"
+      "validating" -> "#{base} task-phase-validating"
       _ -> base
     end
   end

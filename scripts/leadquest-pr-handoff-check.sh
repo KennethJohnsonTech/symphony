@@ -63,7 +63,9 @@ fi
 
 head_push_marker="$(push_marker_path "$head")"
 mkdir -p "$(dirname "$head_push_marker")"
-[ -f "$head_push_marker" ] || date +%s > "$head_push_marker"
+if [ ! -f "$head_push_marker" ]; then
+  fail "missing push marker for current head ${head}; publish with /Users/kennethjohnson/code/symphony/scripts/leadquest-git-push.sh or run /Users/kennethjohnson/code/symphony/scripts/leadquest-record-push-marker.sh immediately after pushing"
+fi
 
 wait_for_codex_review_or_quiet_period() {
   local started_at now elapsed review_status

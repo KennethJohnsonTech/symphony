@@ -99,20 +99,48 @@ defmodule SymphonyElixir.HandoffGate do
   defp validate_git_pushed(_workspace_path, _worker_host), do: :ok
 
   defp validate_git_pushed_for_worker(workspace_path, worker_host, prefix) do
-    with {:ok, upstream} <- run_git(workspace_path, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], worker_host),
+    with {:ok, upstream} <- readable_upstream_ref(workspace_path, worker_host),
          {:ok, head} <- run_git(workspace_path, ["rev-parse", "HEAD"], worker_host),
-         {:ok, upstream_head} <- run_git(workspace_path, ["rev-parse", String.trim(upstream)], worker_host),
+         {:ok, upstream_head} <- run_git(workspace_path, ["rev-parse", upstream], worker_host),
          true <- String.trim(head) == String.trim(upstream_head) do
       :ok
     else
       false ->
         {:error, "#{prefix}local HEAD does not match its upstream branch"}
 
+      {:error, :no_readable_upstream} ->
+        {:error, "#{prefix}branch has no readable upstream; commit and push before handoff"}
+
       {:error, {_output, _status}} ->
         {:error, "#{prefix}branch has no readable upstream; commit and push before handoff"}
 
       {:error, reason} ->
         {:error, "#{prefix}upstream check failed: #{inspect(reason)}"}
+    end
+  end
+
+  defp readable_upstream_ref(workspace_path, worker_host) do
+    case run_git(workspace_path, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], worker_host) do
+      {:ok, upstream} ->
+        {:ok, String.trim(upstream)}
+
+      {:error, {_output, _status}} ->
+        readable_origin_branch_ref(workspace_path, worker_host)
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp readable_origin_branch_ref(workspace_path, worker_host) do
+    with {:ok, branch} <- run_git(workspace_path, ["branch", "--show-current"], worker_host),
+         branch <- String.trim(branch),
+         true <- branch != "",
+         remote_ref <- "refs/remotes/origin/#{branch}",
+         {:ok, _output} <- run_git(workspace_path, ["show-ref", "--verify", "--quiet", remote_ref], worker_host) do
+      {:ok, remote_ref}
+    else
+      _ -> {:error, :no_readable_upstream}
     end
   end
 

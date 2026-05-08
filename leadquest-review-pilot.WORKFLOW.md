@@ -164,7 +164,7 @@ Workflow:
    - For semantic conflicts, stop, move the issue to In Review, and include a conflict brief with files, branch changes, main changes, and recommended options.
 11. Publish with local git/gh only:
    - commit intended changes,
-   - `git push -u origin <branch>`,
+   - `/Users/kennethjohnson/code/symphony/scripts/leadquest-git-push.sh -u origin <branch>` so the push marker is recorded immediately,
    - create or update a ready-for-review PR with `gh pr create` / `gh pr edit`.
    - If `gh` cannot publish, move the issue to In Review with the exact blocker. Do not try GitHub MCP file update tools.
 12. For existing PR review work, do not hand off until GitHub reflects the result:
@@ -175,6 +175,7 @@ Workflow:
 13. Review loop after each push:
    - Run a thread-aware GitHub review sweep with `gh api graphql` over `pullRequest.reviewThreads`.
    - If new automated Codex review threads appear after a push, evaluate them, fix valid in-scope issues, rerun targeted verification plus `pnpm preflight`, commit, push, and repeat.
+   - Use `/Users/kennethjohnson/code/symphony/scripts/leadquest-git-push.sh` for every push; do not use raw `git push` because the wrapper records the current-head marker before checks/review waiting begins.
    - After each push, leave a `Symphony pushed` comment with commit SHA, verification commands/results, and what the next wait is checking.
    - After each push, wait for GitHub Codex to review the latest head commit or for the configured quiet period to elapse before attempting handoff.
    - While checks or Codex review are pending, leave a `Symphony waiting` comment with pending check names or review status and the next poll expectation.

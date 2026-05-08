@@ -688,6 +688,39 @@ defmodule SymphonyElixir.CoreTest do
     end
   end
 
+  test "handoff gate accepts pushed branches without configured upstream when origin ref matches" do
+    test_root =
+      Path.join(
+        System.tmp_dir!(),
+        "symphony-elixir-handoff-origin-ref-#{System.unique_integer([:positive])}"
+      )
+
+    repo = Path.join(test_root, "repo")
+    remote = Path.join(test_root, "remote.git")
+
+    try do
+      write_workflow_file!(Workflow.workflow_file_path(), handoff_review_states: ["In Review"])
+
+      File.mkdir_p!(test_root)
+      System.cmd("git", ["init", "--bare", remote])
+      System.cmd("git", ["init", "-b", "feature", repo])
+      System.cmd("git", ["-C", repo, "config", "user.name", "Test User"])
+      System.cmd("git", ["-C", repo, "config", "user.email", "test@example.com"])
+      File.write!(Path.join(repo, "README.md"), "# clean\n")
+      System.cmd("git", ["-C", repo, "add", "README.md"])
+      System.cmd("git", ["-C", repo, "commit", "-m", "initial"])
+      System.cmd("git", ["-C", repo, "remote", "add", "origin", remote])
+      System.cmd("git", ["-C", repo, "push", "origin", "feature"])
+
+      issue = %Issue{id: "issue-origin-ref", identifier: "MT-781", state: "In Review"}
+      running_entry = %{workspace_path: repo, worker_host: nil}
+
+      assert :ok = SymphonyElixir.HandoffGate.validate(issue, running_entry)
+    after
+      File.rm_rf(test_root)
+    end
+  end
+
   test "terminal issue state stops running agent and cleans workspace" do
     test_root =
       Path.join(

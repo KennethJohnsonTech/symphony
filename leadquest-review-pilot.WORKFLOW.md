@@ -2,7 +2,7 @@
 tracker:
   kind: linear
   api_key: $LINEAR_API_KEY
-  project_slug: "leadquest-codex-pilot-d093af1f95e7"
+  project_slug: "leadquest-codex-pilot-7ab831189359"
   active_states:
     - Todo
     - In Progress

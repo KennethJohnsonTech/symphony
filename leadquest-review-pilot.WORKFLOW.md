@@ -20,7 +20,12 @@ hooks:
     git clone --depth 1 https://github.com/airfive-leadquest/leadquest-v3.git .
     grep -qxF '.symphony/' .git/info/exclude || printf '\n.symphony/\n' >> .git/info/exclude
     /Users/kennethjohnson/code/symphony/scripts/leadquest-bootstrap-issue-branch.sh "$(basename "$PWD")"
-    pnpm install --frozen-lockfile
+    if [ -f scripts/lib/leadquest-env.sh ]; then
+      . scripts/lib/leadquest-env.sh
+      leadquest_bootstrap "$PWD" bootstrap
+    else
+      pnpm install --frozen-lockfile
+    fi
   before_run: |
     if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
       grep -qxF '.symphony/' .git/info/exclude || printf '\n.symphony/\n' >> .git/info/exclude
@@ -56,6 +61,12 @@ hooks:
         else
           git switch -c "$branch"
         fi
+      fi
+      if [ -f scripts/lib/leadquest-env.sh ]; then
+        . scripts/lib/leadquest-env.sh
+        leadquest_bootstrap "$PWD" bootstrap
+      elif [ ! -d node_modules ]; then
+        pnpm install --frozen-lockfile
       fi
     fi
   after_run: |

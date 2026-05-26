@@ -5,6 +5,8 @@ ROOT="/Users/kennethjohnson/code/symphony"
 ELIXIR_DIR="$ROOT/elixir"
 WORKFLOW="$ROOT/leadquest-review-pilot.WORKFLOW.md"
 
+export PATH="/Users/kennethjohnson/.local/bin:/Users/kennethjohnson/.npm-global/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Applications/Codex.app/Contents/Resources:${PATH:-}"
+
 source "$ROOT/scripts/leadquest-symphony-env.sh"
 require_linear_api_key
 
